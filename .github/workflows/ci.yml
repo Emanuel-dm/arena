@@ -7,13 +7,12 @@ on:
     branches: [main, develop]
 
 jobs:
-  lint-structure:
-    name: Repository structure & docs
+  structure:
+    name: Repository structure
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check required files exist
+      - name: Required files exist
         run: |
           set -e
           test -f README.md
@@ -22,39 +21,45 @@ jobs:
           test -f pnpm-workspace.yaml
           test -f .env.example
           test -f docs/architecture/ARCHITECTURE-PACK-v1.0.md
-
-      - name: Check docker-compose syntax
+      - name: docker-compose syntax
         run: docker compose -f docker-compose.yml config -q
 
   node:
-    name: Node workspaces
+    name: Node workspaces (typecheck + test + build)
     runs-on: ubuntu-latest
-    needs: lint-structure
+    needs: structure
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with: { version: 9 }
+        with: { version: 9.15.0 }
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: 'pnpm'
-      - name: Install (no apps yet — skip if lockfile absent)
-        run: |
-          if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else echo "No lockfile yet (Phase 00)"; fi
-      - name: Test (if any)
-        run: |
-          if [ -f pnpm-lock.yaml ]; then pnpm -r --if-present test; else echo "No TS workspaces yet"; fi
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r --if-present typecheck
+      - run: pnpm -r --if-present test
+      - run: pnpm -r --if-present build
 
   php:
-    name: Laravel API
+    name: Laravel API (phpunit)
     runs-on: ubuntu-latest
-    needs: lint-structure
+    needs: structure
+    defaults:
+      run:
+        working-directory: apps/api
     steps:
       - uses: actions/checkout@v4
-      - name: Skip until Phase 01
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, sqlite3, pdo_sqlite, pdo_pgsql, redis
+          coverage: none
+      - name: Install composer deps
+        run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Prepare env
         run: |
-          if [ -f apps/api/composer.json ]; then
-            echo "Laravel detected — would run phpunit";
-          else
-            echo "apps/api not scaffolded yet (Phase 00)";
-          fi
+          cp .env.example .env
+          php artisan key:generate --no-interaction
+      - name: Run phpunit
+        run: ./vendor/bin/phpunit

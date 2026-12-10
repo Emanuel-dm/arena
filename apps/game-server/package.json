@@ -1,0 +1,30 @@
+{
+  "name": "@arena/game-server",
+  "version": "0.0.0",
+  "private": true,
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint \"src/**/*.ts\""
+  },
+  "dependencies": {
+    "@colyseus/core": "0.16.4",
+    "@colyseus/schema": "3.0.29",
+    "@colyseus/ws-transport": "0.16.4",
+    "colyseus": "0.16.4",
+    "chess.js": "1.0.0-beta.8",
+    "ioredis": "5.4.1",
+    "jose": "5.9.6",
+    "pino": "9.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2",
+    "vitest": "2.1.8"
+  }
+}

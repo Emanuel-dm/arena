@@ -1,0 +1,6 @@
+node_modules
+dist
+apps/api/vendor
+apps/api/storage
+apps/api/bootstrap/cache
+pnpm-lock.yaml

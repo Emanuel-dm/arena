@@ -3,11 +3,25 @@
   "version": "0.0.0",
   "private": true,
   "description": "THE ARENA — Social Skill Gaming PvP Platform (monorepo)",
-  "packageManager": "pnpm@9.0.0",
+  "packageManager": "pnpm@9.15.0",
   "scripts": {
     "dev:web": "pnpm --filter @arena/web dev",
     "dev:game": "pnpm --filter @arena/game-server dev",
-    "test": "pnpm -r test"
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "pnpm -r --if-present lint",
+    "format": "prettier --write \"**/*.{ts,vue,json,md,yml,yaml}\" --ignore-path .gitignore",
+    "format:check": "prettier --check \"**/*.{ts,vue,json,md,yml,yaml}\" --ignore-path .gitignore"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.17.0",
+    "@typescript-eslint/eslint-plugin": "8.18.1",
+    "@typescript-eslint/parser": "8.18.1",
+    "eslint": "9.17.0",
+    "eslint-plugin-vue": "9.32.0",
+    "prettier": "3.4.2",
+    "typescript": "5.7.2"
   },
   "engines": {
     "node": ">=20.0.0",
