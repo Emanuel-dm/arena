@@ -36,30 +36,89 @@ jobs:
         with:
           node-version: '20'
           cache: 'pnpm'
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r --if-present typecheck
-      - run: pnpm -r --if-present test
-      - run: pnpm -r --if-present build
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Generate JWT keypair (required by game-server tests)
+        run: ./scripts/generate-jwt-keys.sh
+      - name: Lint
+        run: pnpm -r --if-present lint
+      - name: Typecheck
+        run: pnpm -r --if-present typecheck
+      - name: Test
+        run: pnpm -r --if-present test
+      - name: Build
+        run: pnpm -r --if-present build
 
   php:
-    name: Laravel API (phpunit)
+    name: Laravel API (phpunit on Postgres 16)
     runs-on: ubuntu-latest
     needs: structure
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: arena
+          POSTGRES_PASSWORD: arena
+          POSTGRES_DB: arena_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U arena"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
     defaults:
       run:
         working-directory: apps/api
+
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: mbstring, sqlite3, pdo_sqlite, pdo_pgsql, redis
+          extensions: mbstring, pdo_pgsql, redis
           coverage: none
+
+      - name: Generate JWT keypair
+        run: ../../scripts/generate-jwt-keys.sh
+
       - name: Install composer deps
         run: composer install --no-interaction --prefer-dist --no-progress
-      - name: Prepare env
+
+      - name: Prepare .env and .env.testing (CI secrets live in env)
+        env:
+          DB_PASSWORD: arena
         run: |
           cp .env.example .env
           php artisan key:generate --no-interaction
+          cat > .env.testing <<EOF
+          APP_ENV=testing
+          APP_KEY=$(grep '^APP_KEY=' .env | cut -d= -f2-)
+          DB_CONNECTION=pgsql
+          DB_HOST=127.0.0.1
+          DB_PORT=5432
+          DB_DATABASE=arena_test
+          DB_USERNAME=arena
+          DB_PASSWORD=${DB_PASSWORD}
+          SESSION_DRIVER=file
+          CACHE_STORE=file
+          QUEUE_CONNECTION=sync
+          JWT_ISSUER=https://api.thearena.local
+          JWT_AUDIENCE=the-arena-platform
+          JWT_ACTIVE_KID=k1
+          JWT_PRIVATE_KEY_PATH=../../infrastructure/secrets/jwt-private.pem
+          JWT_PUBLIC_KEY_PATH=../../infrastructure/secrets/jwt-public.pem
+          EOF
+
+      - name: Wait for Postgres
+        run: |
+          for i in $(seq 1 30); do
+            pg_isready -h 127.0.0.1 -U arena && exit 0
+            sleep 1
+          done
+          exit 1
+
       - name: Run phpunit
         run: ./vendor/bin/phpunit

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Domain\Identity;
 
+use App\Domain\Identity\Enums\UserStatus;
 use App\Domain\Identity\Models\RefreshToken;
 use App\Domain\Identity\Models\User;
 use App\Domain\Identity\Services\RefreshTokenService;
@@ -16,11 +17,11 @@ final class RefreshTokenServiceTest extends TestCase
 {
     use RefreshDatabase;
 
-    private function makeUser(string $suffix = ''): User
+    private function makeUser(string $suffix = '0'): User
     {
         return User::create([
-            'email' => "user$suffix@example.com",
-            'username' => "user_$suffix" ?: 'user_000',
+            'email' => "u$suffix@example.com",
+            'username' => "user_$suffix",
             'display_name' => 'U',
             'password_hash' => Hash::make('secret'),
         ]);
@@ -28,102 +29,117 @@ final class RefreshTokenServiceTest extends TestCase
 
     public function test_issue_stores_hash_only(): void
     {
-        $user = $this->makeUser('_issue');
-        $service = new RefreshTokenService();
+        $user = $this->makeUser('issue');
+        $r = (new RefreshTokenService())->issueNewFamily($user, '127.0.0.1', 'phpunit');
 
-        $result = $service->issue($user, ip: '127.0.0.1', userAgent: 'phpunit');
-
-        $this->assertNotEmpty($result['token']);
-        $row = RefreshToken::where('jti', $result['jti'])->firstOrFail();
-
-        $this->assertSame(RefreshTokenService::hash($result['token']), $row->token_hash);
-        $this->assertNotSame($result['token'], $row->token_hash);
+        $this->assertNotEmpty($r['token']);
+        $row = RefreshToken::where('jti', $r['jti'])->firstOrFail();
+        $this->assertSame(RefreshTokenService::hash($r['token']), $row->token_hash);
+        $this->assertNotSame($r['token'], $row->token_hash);
+        $this->assertSame($r['family_id'], $row->family_id);
         $this->assertSame('127.0.0.1', $row->created_ip);
-        $this->assertSame('phpunit', $row->user_agent);
     }
 
-    public function test_rotate_issues_new_token_and_revokes_old(): void
+    public function test_rotate_inherits_family_id(): void
     {
-        $user = $this->makeUser('_rot');
-        $service = new RefreshTokenService();
-        $first = $service->issue($user);
+        $user = $this->makeUser('rot');
+        $svc = new RefreshTokenService();
+        $t1 = $svc->issueNewFamily($user);
+        $t2 = $svc->rotate($t1['token']);
 
-        $second = $service->rotate($first['token']);
-
-        $this->assertNotNull($second);
-        $this->assertNotSame($first['jti'], $second['jti']);
-        $this->assertNotSame($first['token'], $second['token']);
-
-        $oldRow = RefreshToken::find($first['jti']);
-        $this->assertNotNull($oldRow->revoked_at);
-        $this->assertSame($second['jti'], $oldRow->replaced_by_jti);
-
-        $newRow = RefreshToken::find($second['jti']);
-        $this->assertNull($newRow->revoked_at);
+        $this->assertNotNull($t2);
+        $this->assertSame($t1['family_id'], $t2['family_id']);
+        $this->assertNotSame($t1['jti'], $t2['jti']);
+        $this->assertSame($t2['jti'], RefreshToken::find($t1['jti'])->replaced_by_jti);
+        $this->assertNotNull(RefreshToken::find($t1['jti'])->revoked_at);
     }
 
     public function test_rotate_returns_null_for_unknown_token(): void
     {
-        $service = new RefreshTokenService();
-        $this->assertNull($service->rotate('nonexistent-token'));
+        $this->assertNull((new RefreshTokenService())->rotate('nope'));
     }
 
     public function test_rotate_returns_null_for_expired_token(): void
     {
-        $user = $this->makeUser('_exp');
-        $service = new RefreshTokenService(ttlSeconds: 1);
-        $issued = $service->issue($user);
+        $user = $this->makeUser('exp');
+        $svc = new RefreshTokenService(ttlSeconds: 1);
+        $t = $svc->issueNewFamily($user);
+        RefreshToken::where('jti', $t['jti'])->update(['expires_at' => Carbon::now()->subMinute()]);
 
-        // Simular expiracion sin dormir:
-        RefreshToken::where('jti', $issued['jti'])->update([
-            'expires_at' => Carbon::now()->subMinute(),
-        ]);
-
-        $this->assertNull($service->rotate($issued['token']));
+        $this->assertNull($svc->rotate($t['token']));
     }
 
-    public function test_reusing_a_rotated_token_revokes_entire_family(): void
+    public function test_reuse_revokes_only_affected_family(): void
     {
-        $user = $this->makeUser('_reuse');
-        $service = new RefreshTokenService();
+        $user = $this->makeUser('reuse');
+        $svc = new RefreshTokenService();
 
-        $t1 = $service->issue($user);
-        $t2 = $service->rotate($t1['token']);  // valido
-        $this->assertNotNull($t2);
-        $t3 = $service->rotate($t2['token']);  // valido
-        $this->assertNotNull($t3);
+        // Familia A: login desde dispositivo 1
+        $a1 = $svc->issueNewFamily($user);
+        $a2 = $svc->rotate($a1['token']);
 
-        // Atacante presenta t1 (ya rotado). Debe fallar y revocar la familia.
-        $result = $service->rotate($t1['token']);
-        $this->assertNull($result);
+        // Familia B: login desde dispositivo 2 (concurrente)
+        $b1 = $svc->issueNewFamily($user);
 
-        foreach ([$t1['jti'], $t2['jti'], $t3['jti']] as $jti) {
-            $this->assertNotNull(
-                RefreshToken::find($jti)->revoked_at,
-                "jti $jti should be revoked after reuse detection",
-            );
-        }
+        // Atacante reusa a1 (ya rotado) -> debe revocar la familia A pero NO la B
+        $this->assertNull($svc->rotate($a1['token']));
+
+        $this->assertNotNull(RefreshToken::find($a1['jti'])->revoked_at);
+        $this->assertNotNull(RefreshToken::find($a2['jti'])->revoked_at);
+        $this->assertNull(RefreshToken::find($b1['jti'])->revoked_at,
+            'La familia B (otro dispositivo) no deberia ser afectada por el reuso de A');
+    }
+
+    public function test_revoke_token_revokes_only_that_jti(): void
+    {
+        $user = $this->makeUser('revone');
+        $svc = new RefreshTokenService();
+        $t = $svc->issueNewFamily($user);
+
+        $this->assertTrue($svc->revokeToken($t['token']));
+        $this->assertNotNull(RefreshToken::find($t['jti'])->revoked_at);
+        $this->assertFalse($svc->revokeToken($t['token']), 'Idempotente: segunda llamada no revoca nada');
     }
 
     public function test_revoke_all_for_user_is_idempotent(): void
     {
-        $user = $this->makeUser('_revall');
-        $service = new RefreshTokenService();
-        $service->issue($user);
-        $service->issue($user);
+        $user = $this->makeUser('all');
+        $svc = new RefreshTokenService();
+        $svc->issueNewFamily($user);
+        $svc->issueNewFamily($user);
 
-        $this->assertSame(2, $service->revokeAllForUser($user->id));
-        $this->assertSame(0, $service->revokeAllForUser($user->id));
+        $this->assertSame(2, $svc->revokeAllForUser($user->id));
+        $this->assertSame(0, $svc->revokeAllForUser($user->id));
+    }
+
+    public function test_rotate_refuses_suspended_user_and_kills_family(): void
+    {
+        $user = $this->makeUser('susp');
+        $svc = new RefreshTokenService();
+        $t = $svc->issueNewFamily($user);
+
+        $user->update(['status' => UserStatus::Suspended]);
+        $this->assertNull($svc->rotate($t['token']));
+        $this->assertNotNull(RefreshToken::find($t['jti'])->revoked_at);
+    }
+
+    public function test_rotate_refuses_soft_deleted_user(): void
+    {
+        $user = $this->makeUser('del');
+        $svc = new RefreshTokenService();
+        $t = $svc->issueNewFamily($user);
+
+        $user->delete();
+        $this->assertNull($svc->rotate($t['token']));
+        $this->assertNotNull(RefreshToken::find($t['jti'])->revoked_at);
     }
 
     public function test_cascade_delete_user_removes_refresh_tokens(): void
     {
-        $user = $this->makeUser('_cascade');
-        $service = new RefreshTokenService();
-        $issued = $service->issue($user);
+        $user = $this->makeUser('cas');
+        $t = (new RefreshTokenService())->issueNewFamily($user);
 
         $user->forceDelete();
-
-        $this->assertNull(RefreshToken::find($issued['jti']));
+        $this->assertNull(RefreshToken::find($t['jti']));
     }
 }

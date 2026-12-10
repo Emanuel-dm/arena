@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * @property string $jti
  * @property string $user_id
+ * @property string $family_id
  * @property string $token_hash
  * @property \Illuminate\Support\Carbon $issued_at
  * @property \Illuminate\Support\Carbon $expires_at

@@ -11,13 +11,15 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Emision, rotacion y deteccion de reuso de refresh tokens.
+ * Emision, rotacion y deteccion de reuso de refresh tokens con familias.
  *
- * El token opaco entregado al cliente nunca se almacena en claro: persistimos
- * solo su SHA-256. La rotacion emite un token nuevo y marca al anterior como
- * revocado + enlaza `replaced_by_jti`. Si alguien intenta reutilizar un token
- * ya rotado, revocamos TODA la familia (cadena transitiva) del usuario para
- * invalidar la sesion comprometida.
+ * - Un "family" es el linaje de un token desde el login original.
+ *   Cada rotacion hereda el family_id del padre.
+ * - El token opaco entregado al cliente nunca se almacena en claro: solo SHA-256.
+ * - Rotacion: emite nuevo token, revoca el presentado, enlaza `replaced_by_jti`.
+ * - Reuso detectado (presentar un token ya revocado): se revoca TODA LA FAMILIA
+ *   afectada. Otras familias del mismo usuario (otros dispositivos) siguen vivas.
+ * - Logout de todas las sesiones usa `revokeAllForUser`.
  */
 final class RefreshTokenService
 {
@@ -27,47 +29,34 @@ final class RefreshTokenService
     }
 
     /**
-     * Emite un refresh token nuevo. Retorna [jti, tokenPlano, modelo].
-     * El tokenPlano solo existe en memoria y debe entregarse al cliente.
+     * Emite un refresh token iniciando una NUEVA familia (uso: login/register).
      *
-     * @return array{jti: string, token: string, model: RefreshToken}
+     * @return array{jti: string, token: string, family_id: string, model: RefreshToken}
      */
-    public function issue(
+    public function issueNewFamily(
         User $user,
         ?string $ip = null,
         ?string $userAgent = null,
-        ?string $replacesJti = null,
     ): array {
-        $jti = Uuid7::toString();
-        $token = $this->randomTokenString();
-
-        $model = RefreshToken::create([
-            'jti' => $jti,
-            'user_id' => $user->id,
-            'token_hash' => self::hash($token),
-            'issued_at' => Carbon::now(),
-            'expires_at' => Carbon::now()->addSeconds($this->ttlSeconds),
-            'created_ip' => $ip,
-            'user_agent' => $userAgent,
-        ]);
-
-        if ($replacesJti !== null) {
-            RefreshToken::where('jti', $replacesJti)->update([
-                'revoked_at' => Carbon::now(),
-                'replaced_by_jti' => $jti,
-            ]);
-        }
-
-        return ['jti' => $jti, 'token' => $token, 'model' => $model];
+        return $this->createToken(
+            user: $user,
+            familyId: Uuid7::toString(),
+            ip: $ip,
+            userAgent: $userAgent,
+            replacesJti: null,
+        );
     }
 
     /**
-     * Intenta rotar un token. Si el token presentado esta activo, emite uno
-     * nuevo y revoca el presentado. Si el token presentado esta REVOCADO
-     * (posible reuso), revoca toda la familia del usuario y retorna null.
-     * Tambien retorna null si el token no existe o esta expirado.
+     * Intenta rotar un token. Retorna el nuevo par o null.
      *
-     * @return array{jti: string, token: string, model: RefreshToken}|null
+     * - Si el token no existe, esta expirado o es desconocido: null.
+     * - Si el token esta revocado (REUSO): revoca toda su familia y retorna null.
+     * - Si el usuario no puede autenticar (status != active o soft-deleted):
+     *   revoca la familia y retorna null.
+     * - En exito: emite un token nuevo en la misma familia y revoca el presentado.
+     *
+     * @return array{jti: string, token: string, family_id: string, model: RefreshToken}|null
      */
     public function rotate(
         string $presentedToken,
@@ -85,8 +74,7 @@ final class RefreshTokenService
             }
 
             if ($existing->isRevoked()) {
-                // Reuso detectado: alguien presento un token ya rotado. Revocar toda la familia.
-                $this->revokeAllForUser($existing->user_id);
+                $this->revokeFamily($existing->family_id);
 
                 return null;
             }
@@ -95,15 +83,52 @@ final class RefreshTokenService
                 return null;
             }
 
-            /** @var User $user */
-            $user = User::findOrFail($existing->user_id);
+            /** @var User|null $user */
+            $user = User::withTrashed()->find($existing->user_id);
+            if ($user === null || $user->trashed() || ! $user->status->canAuthenticate()) {
+                $this->revokeFamily($existing->family_id);
 
-            return $this->issue($user, $ip, $userAgent, replacesJti: $existing->jti);
+                return null;
+            }
+
+            return $this->createToken(
+                user: $user,
+                familyId: $existing->family_id,
+                ip: $ip,
+                userAgent: $userAgent,
+                replacesJti: $existing->jti,
+            );
         });
     }
 
     /**
-     * Revoca todos los refresh tokens activos del usuario. Idempotente.
+     * Revoca solo la familia dada. Idempotente.
+     */
+    public function revokeFamily(string $familyId): int
+    {
+        return RefreshToken::where('family_id', $familyId)
+            ->whereNull('revoked_at')
+            ->update(['revoked_at' => Carbon::now()]);
+    }
+
+    /**
+     * Revoca un token individual (logout de la sesion actual). Idempotente.
+     * No revoca otros tokens de la misma familia, pero al no poder rotar mas
+     * desde este la familia queda efectivamente cerrada.
+     */
+    public function revokeToken(string $presentedToken): bool
+    {
+        $hash = self::hash($presentedToken);
+
+        $updated = RefreshToken::where('token_hash', $hash)
+            ->whereNull('revoked_at')
+            ->update(['revoked_at' => Carbon::now()]);
+
+        return $updated > 0;
+    }
+
+    /**
+     * Revoca todas las familias del usuario (logout-all). Idempotente.
      */
     public function revokeAllForUser(string $userId): int
     {
@@ -117,9 +142,43 @@ final class RefreshTokenService
         return hash('sha256', $plainToken);
     }
 
-    private function randomTokenString(): string
-    {
-        // 32 bytes = 256 bits de entropia, en hex (64 chars).
-        return bin2hex(random_bytes(32));
+    /**
+     * @return array{jti: string, token: string, family_id: string, model: RefreshToken}
+     */
+    private function createToken(
+        User $user,
+        string $familyId,
+        ?string $ip,
+        ?string $userAgent,
+        ?string $replacesJti,
+    ): array {
+        $jti = Uuid7::toString();
+        $token = bin2hex(random_bytes(32));
+        $now = Carbon::now();
+
+        $model = RefreshToken::create([
+            'jti' => $jti,
+            'user_id' => $user->id,
+            'family_id' => $familyId,
+            'token_hash' => self::hash($token),
+            'issued_at' => $now,
+            'expires_at' => $now->copy()->addSeconds($this->ttlSeconds),
+            'created_ip' => $ip,
+            'user_agent' => $userAgent,
+        ]);
+
+        if ($replacesJti !== null) {
+            RefreshToken::where('jti', $replacesJti)->update([
+                'revoked_at' => $now,
+                'replaced_by_jti' => $jti,
+            ]);
+        }
+
+        return [
+            'jti' => $jti,
+            'token' => $token,
+            'family_id' => $familyId,
+            'model' => $model,
+        ];
     }
 }
