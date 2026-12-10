@@ -29,20 +29,24 @@ Read `docs/architecture/ARCHITECTURE-PACK-v1.0.md` before implementing any featu
 Authentication: asymmetric JWT, RS256 initially.
 
 Chess modes:
+
 - Blitz 3+0.
 - Blitz 5+0.
 
 Social world:
+
 - Persistent central lobby.
 - Instanced private rooms.
 
 Architecture:
+
 - Monorepo.
 - Modular monolith for Laravel.
 - Single Node.js game-server deployment.
 - Docker Compose.
 
 Explicit exclusions:
+
 - Cosmetics marketplace.
 - Native mobile applications.
 - Horizontal scaling.

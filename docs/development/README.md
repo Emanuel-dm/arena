@@ -44,14 +44,14 @@ docker compose up -d postgres redis
 
 ## Comandos útiles
 
-| Acción | Comando |
-|---|---|
-| Typecheck TS | `pnpm typecheck` |
-| Tests TS | `pnpm test` |
-| Tests PHP | `(cd apps/api && ./vendor/bin/phpunit)` |
-| Build | `pnpm build` |
-| Lint | `pnpm lint` |
-| Format | `pnpm format` |
+| Acción       | Comando                                 |
+| ------------ | --------------------------------------- |
+| Typecheck TS | `pnpm typecheck`                        |
+| Tests TS     | `pnpm test`                             |
+| Tests PHP    | `(cd apps/api && ./vendor/bin/phpunit)` |
+| Build        | `pnpm build`                            |
+| Lint         | `pnpm lint`                             |
+| Format       | `pnpm format`                           |
 
 ## Health endpoints
 

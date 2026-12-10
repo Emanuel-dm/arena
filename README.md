@@ -42,14 +42,14 @@ O todo junto vía Docker Compose: `docker compose up`.
 
 ## Scripts raíz
 
-| Script | Qué hace |
-|---|---|
-| `pnpm install` | Instala TS workspace completo |
+| Script           | Qué hace                             |
+| ---------------- | ------------------------------------ |
+| `pnpm install`   | Instala TS workspace completo        |
 | `pnpm typecheck` | `tsc --noEmit` en todos los paquetes |
-| `pnpm test` | Vitest en todos los paquetes |
-| `pnpm build` | Build de web y game-server |
-| `pnpm lint` | ESLint |
-| `pnpm format` | Prettier --write |
+| `pnpm test`      | Vitest en todos los paquetes         |
+| `pnpm build`     | Build de web y game-server           |
+| `pnpm lint`      | ESLint                               |
+| `pnpm format`    | Prettier --write                     |
 
 ## Documentos clave
 

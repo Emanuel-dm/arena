@@ -2,17 +2,17 @@
 
 **Social Skill Gaming PvP Platform**
 
-| Propiedad | Definición |
-|---|---|
-| Producto | THE ARENA |
-| Versión | 1.0 |
-| Estado | Arquitectura base aprobada |
-| Fecha | 10 de diciembre de 2026 |
-| Tipo | Plataforma web social y competitiva |
-| Mercado inicial | Colombia |
-| Juego inicial | Chess PvP Blitz |
-| Arquitectura | Monorepo modular |
-| Documento | RFC / Technical Architecture |
+| Propiedad       | Definición                          |
+| --------------- | ----------------------------------- |
+| Producto        | THE ARENA                           |
+| Versión         | 1.0                                 |
+| Estado          | Arquitectura base aprobada          |
+| Fecha           | 10 de diciembre de 2026             |
+| Tipo            | Plataforma web social y competitiva |
+| Mercado inicial | Colombia                            |
+| Juego inicial   | Chess PvP Blitz                     |
+| Arquitectura    | Monorepo modular                    |
+| Documento       | RFC / Technical Architecture        |
 
 > Documento canónico. Cualquier desviación requiere RFC adicional en `docs/rfcs/`.
 
@@ -41,30 +41,30 @@ Backend autoritativo · separación negocio/tiempo real · seguridad por defecto
 
 ## 2. Stack tecnológico aprobado
 
-| Componente | Tecnología |
-|---|---|
-| Frontend | Vue 3 + TypeScript |
-| Build | Vite |
-| Estado | Pinia |
-| Routing | Vue Router |
-| Mundo isométrico | Phaser 3 |
-| Backend | Laravel |
-| Panel administrativo | Filament |
-| Game Server | Node.js + TypeScript |
-| Multiplayer | Colyseus |
-| Reglas de ajedrez | chess.js |
-| Comunicación web | REST + WebSocket |
-| Base de datos | PostgreSQL |
-| Caché y coordinación | Redis |
-| Autenticación | JWT asimétrico (RS256) |
-| Archivos | Cloudflare R2 |
-| Proxy | Nginx |
-| Contenedores | Docker Compose |
-| Observabilidad | Sentry + Prometheus + Grafana |
-| Pruebas frontend | Vitest |
-| Pruebas backend | PHPUnit |
-| Pruebas Node | Vitest |
-| Pruebas E2E | Playwright |
+| Componente           | Tecnología                    |
+| -------------------- | ----------------------------- |
+| Frontend             | Vue 3 + TypeScript            |
+| Build                | Vite                          |
+| Estado               | Pinia                         |
+| Routing              | Vue Router                    |
+| Mundo isométrico     | Phaser 3                      |
+| Backend              | Laravel                       |
+| Panel administrativo | Filament                      |
+| Game Server          | Node.js + TypeScript          |
+| Multiplayer          | Colyseus                      |
+| Reglas de ajedrez    | chess.js                      |
+| Comunicación web     | REST + WebSocket              |
+| Base de datos        | PostgreSQL                    |
+| Caché y coordinación | Redis                         |
+| Autenticación        | JWT asimétrico (RS256)        |
+| Archivos             | Cloudflare R2                 |
+| Proxy                | Nginx                         |
+| Contenedores         | Docker Compose                |
+| Observabilidad       | Sentry + Prometheus + Grafana |
+| Pruebas frontend     | Vitest                        |
+| Pruebas backend      | PHPUnit                       |
+| Pruebas Node         | Vitest                        |
+| Pruebas E2E          | Playwright                    |
 
 Versiones se fijan en los archivos de dependencias al iniciar cada app. Sin versiones flotantes en producción.
 
@@ -144,9 +144,11 @@ PNPM Workspaces (TS) + Composer (Laravel). No duplicar contratos entre aplicacio
 ## 5. RFC-001: Autenticación JWT
 
 ### Decisión
+
 Autenticación centralizada en Laravel con JWT firmado asimétricamente (RS256). Laravel emite tokens. Node.js verifica usando exclusivamente la clave pública.
 
 ### Flujo
+
 1. Usuario inicia sesión en Laravel.
 2. Laravel verifica credenciales.
 3. Laravel emite access token.
@@ -157,6 +159,7 @@ Autenticación centralizada en Laravel con JWT firmado asimétricamente (RS256).
 8. Node comprueba autorización para la sala.
 
 ### Claims
+
 ```json
 {
   "iss": "https://api.thearena.example",
@@ -170,6 +173,7 @@ Autenticación centralizada en Laravel con JWT firmado asimétricamente (RS256).
 ```
 
 ### Reglas
+
 Access token corto · refresh rotativo · revocación de sesiones · rotación de claves · validar aud/iss/exp · sin secretos en frontend · no confiar en roles del cliente · separar autenticación de autorización · refresh tokens en HttpOnly + CSRF cuando corresponda.
 
 ---
@@ -181,6 +185,7 @@ Access token corto · refresh rotativo · revocación de sesiones · rotación d
 **B. Salas instanciadas**: privadas, torneos, partidas, espectadores, independientes, capacidad configurable.
 
 ### Reglas
+
 - Un jugador: una sesión activa de juego principal.
 - Permisos de sala validados en servidor.
 - Movimiento validado por velocidad y colisiones.
@@ -190,6 +195,7 @@ Access token corto · refresh rotativo · revocación de sesiones · rotación d
 - Espectadores no emiten movimientos.
 
 ### Eventos
+
 `lobby.join · lobby.leave · lobby.player_joined · lobby.player_left · player.move · player.presence · chat.send · chat.message · room.create · room.join · room.leave · room.state`
 
 ---
@@ -199,26 +205,32 @@ Access token corto · refresh rotativo · revocación de sesiones · rotación d
 ### Modalidades v1
 
 | Modalidad | Tiempo inicial | Incremento |
-|---|---:|---:|
-| Blitz 3+0 | 180 s | 0 |
-| Blitz 5+0 | 300 s | 0 |
+| --------- | -------------: | ---------: |
+| Blitz 3+0 |          180 s |          0 |
+| Blitz 5+0 |          300 s |          0 |
 
 ### Motor
+
 `chess.js` como motor de reglas. Servidor controla: turno, movimientos legales, jaque, jaque mate, enroque, promoción, capturas, en passant, tablas, repetición, regla 50 mov., material insuficiente, tiempo agotado, abandono. Reclamación de tablas disponible.
 
 ### Reloj
+
 Autoritativo, monotónico del servidor. No se confía en el reloj del navegador.
 
 ### Movimiento
+
 ```json
 { "matchId": "uuid", "from": "e2", "to": "e4", "promotion": null, "sequence": 1 }
 ```
+
 Servidor: autentica → verifica participación/turno/secuencia/tiempo → valida → actualiza → persiste evento → notifica a participantes y espectadores.
 
 ### Persistencia
+
 FEN inicial/final, PGN, movimientos, participantes, resultado, duración, modalidad, versión de reglas, eventos, historial de reconexiones.
 
 ### ELO
+
 Rating inicial y K configurables · cálculo W/L/D · historial · estadísticas por modalidad. Rankings independientes por modalidad.
 
 ---
@@ -279,20 +291,20 @@ RBAC con mínimo privilegio. Operaciones críticas: permiso específico + regist
 
 PostgreSQL es la fuente de verdad.
 
-| Dominio | Tablas |
-|---|---|
-| Identity | users, player_profiles, user_verifications, sessions |
-| Social | lobby_rooms, room_members, chat_messages, friendships, blocks |
-| Games | games, game_modes, matches, match_participants, game_moves, match_events |
-| Ranking | player_stats, rating_history, seasons, leaderboard_snapshots |
-| Tournaments | tournaments, tournament_entries, tournament_rounds, tournament_matches |
-| Finance | wallets, ledger_transactions, ledger_entries, deposits, withdrawals |
-| Escrow | escrow_accounts, escrow_movements |
-| Compliance | compliance_reviews, eligibility_checks |
-| Security | reports, sanctions, fraud_flags, anti_cheat_reviews |
-| Administration | admin_actions, audit_logs |
-| Notifications | notifications, notification_preferences, outbox_events |
-| Analytics | player_activity, daily_metrics |
+| Dominio        | Tablas                                                                   |
+| -------------- | ------------------------------------------------------------------------ |
+| Identity       | users, player_profiles, user_verifications, sessions                     |
+| Social         | lobby_rooms, room_members, chat_messages, friendships, blocks            |
+| Games          | games, game_modes, matches, match_participants, game_moves, match_events |
+| Ranking        | player_stats, rating_history, seasons, leaderboard_snapshots             |
+| Tournaments    | tournaments, tournament_entries, tournament_rounds, tournament_matches   |
+| Finance        | wallets, ledger_transactions, ledger_entries, deposits, withdrawals      |
+| Escrow         | escrow_accounts, escrow_movements                                        |
+| Compliance     | compliance_reviews, eligibility_checks                                   |
+| Security       | reports, sanctions, fraud_flags, anti_cheat_reviews                      |
+| Administration | admin_actions, audit_logs                                                |
+| Notifications  | notifications, notification_preferences, outbox_events                   |
+| Analytics      | player_activity, daily_metrics                                           |
 
 Reglas: UUID en entidades principales · FKs · índices compuestos · constraints · ACID · row locks en finanzas · migraciones versionadas · seeders reproducibles · auditoría. No usar JSONB como sustituto indiscriminado de columnas relacionales.
 
@@ -324,17 +336,17 @@ Sin Kubernetes ni escalamiento horizontal. Reinicios controlados y recuperación
 
 ## 16. Roadmap
 
-| Fase | Objetivo |
-|---|---|
-| 0 | Fundación y estructura |
-| 1 | Identidad y autenticación |
-| 2 | Game Server y ajedrez |
-| 3 | Mundo social híbrido |
-| 4 | Ranking y torneos |
-| 5 | Economía y ledger |
-| 6 | Administración y seguridad |
-| 7 | Analítica e integración |
-| 8 | QA y beta |
+| Fase | Objetivo                   |
+| ---- | -------------------------- |
+| 0    | Fundación y estructura     |
+| 1    | Identidad y autenticación  |
+| 2    | Game Server y ajedrez      |
+| 3    | Mundo social híbrido       |
+| 4    | Ranking y torneos          |
+| 5    | Economía y ledger          |
+| 6    | Administración y seguridad |
+| 7    | Analítica e integración    |
+| 8    | QA y beta                  |
 
 Cada fase: implementación · pruebas · documentación · criterios de aceptación · revisión de seguridad · commit independiente.
 

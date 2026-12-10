@@ -11,7 +11,18 @@ import { RouterView } from 'vue-router'
 </template>
 
 <style>
-:root { color-scheme: dark; }
-body { margin: 0; font-family: system-ui, sans-serif; background: #0f1115; color: #e6e9ef; }
-.shell { max-width: 720px; margin: 4rem auto; padding: 0 1rem; }
+:root {
+  color-scheme: dark;
+}
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: #0f1115;
+  color: #e6e9ef;
+}
+.shell {
+  max-width: 720px;
+  margin: 4rem auto;
+  padding: 0 1rem;
+}
 </style>
