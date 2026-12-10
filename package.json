@@ -1,0 +1,16 @@
+{
+  "name": "the-arena",
+  "version": "0.0.0",
+  "private": true,
+  "description": "THE ARENA — Social Skill Gaming PvP Platform (monorepo)",
+  "packageManager": "pnpm@9.0.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @arena/web dev",
+    "dev:game": "pnpm --filter @arena/game-server dev",
+    "test": "pnpm -r test"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}
