@@ -96,4 +96,9 @@ class User extends Authenticatable
     {
         return $this->hasMany(RefreshToken::class, 'user_id');
     }
+
+    public function profile(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(\App\Domain\Social\Models\PlayerProfile::class, 'user_id');
+    }
 }
