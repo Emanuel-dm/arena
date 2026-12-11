@@ -17,6 +17,8 @@
     "forceConsistentCasingInFileNames": true,
     "declaration": false,
     "sourceMap": true,
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false,
     "types": ["node", "vitest/globals"]
   },
   "include": ["src/**/*.ts"],

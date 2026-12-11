@@ -28,6 +28,22 @@ jobs:
     name: Node workspaces (typecheck + test + build)
     runs-on: ubuntu-latest
     needs: structure
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: '6379'
+
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -68,6 +84,15 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
 
     defaults:
       run:
@@ -110,6 +135,9 @@ jobs:
           JWT_ACTIVE_KID=k1
           JWT_PRIVATE_KEY_PATH=../../infrastructure/secrets/jwt-private.pem
           JWT_PUBLIC_KEY_PATH=../../infrastructure/secrets/jwt-public.pem
+          REDIS_HOST=127.0.0.1
+          REDIS_PORT=6379
+          REDIS_ARENA_DB=15
           EOF
 
       - name: Wait for Postgres

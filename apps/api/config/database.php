@@ -179,6 +179,25 @@ return [
             'backoff_cap' => env('REDIS_BACKOFF_CAP', 1000),
         ],
 
+        /*
+        | Conexion dedicada a THE ARENA. Comparte la instancia Redis del VPS con
+        | otros proyectos; el aislamiento se hace por DB index (REDIS_ARENA_DB,
+        | default 1) y por prefix obligatorio 'arena:'. NO usar FLUSHDB desde
+        | la aplicacion: la base la comparten otros procesos.
+        */
+        'arena' => [
+            'url' => env('REDIS_URL'),
+            'host' => env('REDIS_HOST', '127.0.0.1'),
+            'username' => env('REDIS_USERNAME'),
+            'password' => env('REDIS_PASSWORD'),
+            'port' => env('REDIS_PORT', '6379'),
+            'database' => env('REDIS_ARENA_DB', '1'),
+            'options' => [
+                // phpredis aplica el prefix automaticamente a toda key.
+                'prefix' => 'arena:',
+            ],
+        ],
+
     ],
 
 ];

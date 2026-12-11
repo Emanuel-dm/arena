@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\V1\Social\InvitationController;
 use App\Http\Controllers\Api\V1\Social\ProfileController;
 use App\Http\Controllers\Api\V1\Social\ReportController;
 use App\Http\Controllers\Api\V1\Social\RoomController;
+use App\Http\Controllers\Api\V1\Social\TicketController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -32,6 +33,7 @@ Route::prefix('v1')->group(function (): void {
     // -------------- Social World SW-01 --------------
     // Perfil publico (no requiere JWT)
     Route::get('players/{username}', [ProfileController::class, 'show']);
+    Route::get('players/{username}/stats', [ProfileController::class, 'stats']);
 
     Route::middleware('jwt')->group(function (): void {
         // Perfil propio
@@ -68,5 +70,9 @@ Route::prefix('v1')->group(function (): void {
         // Reportes
         Route::get('me/reports', [ReportController::class, 'index']);
         Route::post('reports', [ReportController::class, 'store'])->middleware('throttle:10,60');
+
+        // Tickets de WebSocket (SW-02)
+        Route::post('ws/lobby/ticket', [TicketController::class, 'lobby'])->middleware('throttle:60,1');
+        Route::post('ws/rooms/{room:slug}/ticket', [TicketController::class, 'room'])->middleware('throttle:60,1');
     });
 });

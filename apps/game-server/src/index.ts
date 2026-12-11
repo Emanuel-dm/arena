@@ -2,6 +2,9 @@ import { createServer } from 'node:http'
 import { Server } from 'colyseus'
 import { WebSocketTransport } from '@colyseus/ws-transport'
 import { pino } from 'pino'
+import { jwtVerifierFromEnv } from './auth/jwt'
+import { redisFromEnv } from './infrastructure/redis'
+import { LobbyRoom, RoomRoom, type LobbyRoomDeps } from './rooms/LobbyRoom'
 
 const log = pino({ name: 'arena-game-server' })
 
@@ -23,6 +26,14 @@ export const gameServer = new Server({
 })
 
 if (process.env.NODE_ENV !== 'test') {
+  const deps: LobbyRoomDeps = {
+    verifier: jwtVerifierFromEnv(),
+    redis: redisFromEnv(),
+  }
+
+  gameServer.define('lobby', LobbyRoom, { deps })
+  gameServer.define('room', RoomRoom, { deps }).filterBy(['slug'])
+
   httpServer.listen(port, host, () => {
     log.info({ host, port }, 'arena-game-server listening')
   })
