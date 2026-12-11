@@ -24,11 +24,17 @@ return [
     // Ventana de tolerancia en segundos para clock skew entre servicios.
     'leeway' => (int) env('JWT_LEEWAY', 5),
 
-    // Access token: 10 minutos.
+    // Access token: 10 minutos (600 segundos). Valor aprobado en Identity Core v1.1.
     'access_ttl' => (int) env('JWT_ACCESS_TTL', 600),
 
     // Refresh token: 30 dias.
     'refresh_ttl' => (int) env('JWT_REFRESH_TTL', 2_592_000),
+
+    // Ventana de gracia para rotaciones concurrentes del mismo refresh token.
+    // Si un token aparece como revoked_at pero su revocacion es reciente (y existe
+    // replaced_by_jti), lo tratamos como una doble peticion benigna (null, sin
+    // revocar la familia). Fuera de la ventana lo tratamos como reuso real.
+    'refresh_concurrency_grace_seconds' => (int) env('JWT_REFRESH_CONCURRENCY_GRACE', 10),
 
     // Clave activa para firmar access tokens.
     'active_kid' => env('JWT_ACTIVE_KID', 'k1'),

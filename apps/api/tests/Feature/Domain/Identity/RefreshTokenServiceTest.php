@@ -69,10 +69,10 @@ final class RefreshTokenServiceTest extends TestCase
         $this->assertNull($svc->rotate($t['token']));
     }
 
-    public function test_reuse_revokes_only_affected_family(): void
+    public function test_reuse_outside_grace_revokes_only_affected_family(): void
     {
         $user = $this->makeUser('reuse');
-        $svc = new RefreshTokenService();
+        $svc = new RefreshTokenService(concurrencyGraceSeconds: 10);
 
         // Familia A: login desde dispositivo 1
         $a1 = $svc->issueNewFamily($user);
@@ -81,7 +81,13 @@ final class RefreshTokenServiceTest extends TestCase
         // Familia B: login desde dispositivo 2 (concurrente)
         $b1 = $svc->issueNewFamily($user);
 
-        // Atacante reusa a1 (ya rotado) -> debe revocar la familia A pero NO la B
+        // Mover la rotacion de a1 fuera de la ventana de gracia
+        // para que el siguiente reuso cuente como ataque real.
+        RefreshToken::where('jti', $a1['jti'])->update([
+            'revoked_at' => Carbon::now()->subSeconds(60),
+        ]);
+
+        // Atacante reusa a1 -> debe revocar la familia A pero NO la B
         $this->assertNull($svc->rotate($a1['token']));
 
         $this->assertNotNull(RefreshToken::find($a1['jti'])->revoked_at);

@@ -62,6 +62,12 @@ final class RefreshAndLogoutTest extends TestCase
             'password' => 'correct-horse-battery-staple',
         ])->assertStatus(200)->json('tokens');
 
+        // Para que el siguiente intento cuente como reuso REAL y no como
+        // duplicado concurrente, mover la revocacion del t1 fuera de la
+        // ventana de gracia (default 10s).
+        \App\Domain\Identity\Models\RefreshToken::where('token_hash', \App\Domain\Identity\Services\RefreshTokenService::hash($t1['refresh_token']))
+            ->update(['revoked_at' => \Illuminate\Support\Carbon::now()->subSeconds(60)]);
+
         // Reuso del t1 original: debe revocar familia A pero NO la familia B
         $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $t1['refresh_token']])
             ->assertStatus(401);
@@ -73,6 +79,27 @@ final class RefreshAndLogoutTest extends TestCase
         // Y t2 tambien esta revocado (familia A entera)
         $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $t2['refresh_token']])
             ->assertStatus(401);
+    }
+
+    public function test_duplicate_concurrent_refresh_does_not_kill_family(): void
+    {
+        // Simula el escenario: cliente envia el mismo refresh dos veces seguidas
+        // (por doble click, retry de red, etc). El primero rota, el segundo
+        // dentro de la ventana de gracia debe fallar 401 pero NO revocar la
+        // familia del primero.
+        $t1 = $this->registerAndGetTokens('dup@example.com', 'dup_user');
+
+        $t2 = $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $t1['refresh_token']])
+            ->assertStatus(200)
+            ->json('tokens');
+
+        // Segunda llamada con t1 (dentro de la ventana)
+        $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $t1['refresh_token']])
+            ->assertStatus(401);
+
+        // t2 debe seguir funcionando: la sesion legitima no se mata.
+        $this->postJson('/api/v1/auth/refresh', ['refresh_token' => $t2['refresh_token']])
+            ->assertStatus(200);
     }
 
     public function test_refresh_rejects_suspended_user_and_kills_family(): void

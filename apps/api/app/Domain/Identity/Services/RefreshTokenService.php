@@ -25,6 +25,14 @@ final class RefreshTokenService
 {
     public function __construct(
         private readonly int $ttlSeconds = 2_592_000, // 30 dias
+        /**
+         * Ventana de gracia para rotaciones concurrentes del mismo token.
+         * Dentro de este margen (en segundos), una llamada a rotate() que
+         * encuentre el token ya revocado+reemplazado se trata como duplicado
+         * benigno y devuelve null sin tocar la familia. Fuera del margen es
+         * reuso real y revoca la familia entera.
+         */
+        private readonly int $concurrencyGraceSeconds = 10,
     ) {
     }
 
@@ -74,7 +82,18 @@ final class RefreshTokenService
             }
 
             if ($existing->isRevoked()) {
-                $this->revokeFamily($existing->family_id);
+                // Distinguir doble rotacion concurrente (benigna) de reuso real.
+                // Si el token ya fue reemplazado hace poco (< graceSeconds) por
+                // otro jti, asumimos que un cliente duplico la peticion mientras
+                // la primera se completaba: devolvemos null sin matar la familia.
+                // Fuera de la ventana => reuso real => revocar la familia.
+                $recentlyReplaced = $existing->replaced_by_jti !== null
+                    && $existing->revoked_at !== null
+                    && $existing->revoked_at->diffInSeconds(Carbon::now()) <= $this->concurrencyGraceSeconds;
+
+                if (! $recentlyReplaced) {
+                    $this->revokeFamily($existing->family_id);
+                }
 
                 return null;
             }

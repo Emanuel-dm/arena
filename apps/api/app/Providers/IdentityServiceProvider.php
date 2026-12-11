@@ -19,6 +19,7 @@ final class IdentityServiceProvider extends ServiceProvider
 
         $this->app->singleton(RefreshTokenService::class, fn () => new RefreshTokenService(
             ttlSeconds: (int) config('jwt.refresh_ttl', 2_592_000),
+            concurrencyGraceSeconds: (int) config('jwt.refresh_concurrency_grace_seconds', 10),
         ));
     }
 }
