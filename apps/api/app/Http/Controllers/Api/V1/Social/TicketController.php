@@ -18,19 +18,22 @@ final class TicketController extends Controller
     }
 
     /**
-     * Emite ticket para el lobby. Scope = "lobby".
+     * Discovery endpoint para el lobby. NO emite un secreto: el cliente usa
+     * directamente su access_token en el handshake WS (Social World RFC §4.6).
+     * Emitir un ticket aqui seria overhead sin valor: el lobby es global y
+     * el JWT ya carga la autoridad con el scope 'lobby:join'. Las salas
+     * privadas SI emiten ticket single-use via `room()`.
      */
     public function lobby(Request $request): JsonResponse
     {
-        $ticket = $this->tickets->issue(
-            userId: $request->user()->id,
-            roomScope: 'lobby',
-        );
-
         return response()->json([
-            'ticket' => $ticket,
-            'expires_in' => 60,
-            'ws_url' => config('app.ws_base_url', 'ws://localhost:2567') . '/lobby',
+            'ws_url' => config('arena.ws_base_url') . '/lobby',
+            'authorization' => [
+                'kind' => 'jwt',
+                'header' => 'Authorization',
+                'hint' => 'Bearer <access_token>',
+            ],
+            'user_id' => $request->user()->id,
         ]);
     }
 
@@ -52,7 +55,12 @@ final class TicketController extends Controller
         return response()->json([
             'ticket' => $ticket,
             'expires_in' => 60,
-            'ws_url' => config('app.ws_base_url', 'ws://localhost:2567') . "/room/{$room->slug}",
+            'ws_url' => config('arena.ws_base_url') . "/room/{$room->slug}",
+            'authorization' => [
+                'kind' => 'jwt+ticket',
+                'header' => 'Authorization',
+                'hint' => 'Bearer <access_token> (header) + ticket (ws options)',
+            ],
         ]);
     }
 }

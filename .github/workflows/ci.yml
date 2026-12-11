@@ -56,11 +56,13 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Generate JWT keypair (required by game-server tests)
         run: ./scripts/generate-jwt-keys.sh
+      - name: Build shared packages (protocol provides runtime .js for game-server)
+        run: pnpm --filter @arena/game-protocol build
       - name: Lint
         run: pnpm -r --if-present lint
       - name: Typecheck
         run: pnpm -r --if-present typecheck
-      - name: Test
+      - name: Test (includes real WS integration test via harness child process)
         run: pnpm -r --if-present test
       - name: Build
         run: pnpm -r --if-present build

@@ -2,13 +2,22 @@ import type { AuthContext, Client } from '@colyseus/core'
 import { Room } from '@colyseus/core'
 import type Redis from 'ioredis'
 import { Schema, MapSchema, type } from '@colyseus/schema'
+import type { ClientMessage, Direction8, TilePos, WorldMap } from '@arena/game-protocol'
 import type { JwtVerifier, AuthedUser } from '../auth/jwt'
 import { PresenceTracker } from '../social/presence'
+import { DestinationRateLimiter, MovementService, directionBetween } from '../world/MovementService'
 import { RoomAuthorizer } from './RoomAuthorizer'
 
 export class PlayerState extends Schema {
   @type('string') public userId = ''
   @type('string') public username = ''
+  @type('number') public x = 0
+  @type('number') public y = 0
+  @type('number') public direction: Direction8 = 4
+  @type('number') public targetX = 0
+  @type('number') public targetY = 0
+  @type('number') public moveStartedAt = 0
+  @type('number') public tileArrivedAt = 0
 }
 
 export class LobbyState extends Schema {
@@ -18,13 +27,13 @@ export class LobbyState extends Schema {
 export interface LobbyRoomDeps {
   verifier: JwtVerifier
   redis: Redis
+  map: WorldMap
   presence?: PresenceTracker
   usernameLoader?: (userId: string) => Promise<string>
 }
 
 /**
- * Lobby central. Un unico room instance en v1. Thin adapter sobre
- * RoomAuthorizer + PresenceTracker; la logica testable vive ahi.
+ * Lobby central. Server-authoritative movement sobre un mapa isometrico.
  */
 export class LobbyRoom extends Room<LobbyState> {
   public static readonly ROOM_SCOPE = 'lobby'
@@ -33,13 +42,21 @@ export class LobbyRoom extends Room<LobbyState> {
   private deps!: LobbyRoomDeps
   private presenceTracker!: PresenceTracker
   private authorizer!: RoomAuthorizer
+  private movement!: MovementService
+  private limiters = new Map<string, DestinationRateLimiter>()
+  private spawnCursor = 0
 
   public async onCreate(options: { deps: LobbyRoomDeps }): Promise<void> {
     this.deps = options.deps
     this.presenceTracker = this.deps.presence ?? new PresenceTracker(this.deps.redis)
     this.authorizer = new RoomAuthorizer(this.deps.verifier, this.deps.redis)
+    this.movement = new MovementService(this.deps.map)
     this.maxClients = LobbyRoom.MAX_CLIENTS
     this.state = new LobbyState()
+
+    this.onMessage('move', (client, message: ClientMessage) => {
+      void this.handleMove(client, message)
+    })
   }
 
   public async onAuth(
@@ -61,20 +78,85 @@ export class LobbyRoom extends Room<LobbyState> {
       ? await this.deps.usernameLoader(auth.sub).catch(() => auth.sub)
       : auth.sub
 
+    const spawn = this.pickSpawn()
     const player = new PlayerState()
+    const now = Date.now()
     player.userId = auth.sub
     player.username = username
+    player.x = spawn.x
+    player.y = spawn.y
+    player.targetX = spawn.x
+    player.targetY = spawn.y
+    player.direction = 4
+    player.moveStartedAt = now
+    player.tileArrivedAt = now
     this.state.players.set(client.sessionId, player)
+
+    this.limiters.set(client.sessionId, new DestinationRateLimiter())
   }
 
   public async onLeave(client: Client): Promise<void> {
     this.state.players.delete(client.sessionId)
+    this.limiters.delete(client.sessionId)
     await this.presenceTracker.sessionLeave(client.sessionId)
+  }
+
+  private handleMove(client: Client, message: ClientMessage): void {
+    if (message?.type !== 'move') return
+    const player = this.state.players.get(client.sessionId)
+    if (!player) return
+
+    const limiter = this.limiters.get(client.sessionId)
+    if (!limiter) return
+
+    const result = this.movement.request({
+      currentPos: { x: player.x, y: player.y },
+      destination: message.destination,
+      limiter,
+    })
+
+    if (!result.ok) {
+      client.send('move_rejected', { type: 'move_rejected', reason: result.reason })
+      return
+    }
+
+    // Autoridad: fijamos el path final en el state. El cliente interpola.
+    const now = Date.now()
+    const dest = result.path[result.path.length - 1]!
+    player.targetX = dest.x
+    player.targetY = dest.y
+    player.moveStartedAt = now
+    // Para v1 el "tileArrivedAt" se aproxima como now + tile_speed por el primer paso.
+    const firstStep = result.path[1] ?? result.path[0]!
+    player.tileArrivedAt = now + 200
+    player.direction = directionBetween(result.path[0]!, firstStep)
+
+    // Nota: el schema Colyseus se sincroniza automaticamente. Avanzar la posicion
+    // nominal (x, y) hacia el target lo hace un timer del server (clock.setInterval)
+    // en SW-03.1; para esta primera entrega, el server fija posicion final
+    // despues de totalMs usando setTimeout. Cliente interpola suave entre tiles.
+    this.clock.setTimeout(() => {
+      // Si el jugador sigue en la sala y no fue reemplazado por otro move intermedio.
+      if (player.moveStartedAt === now) {
+        player.x = dest.x
+        player.y = dest.y
+        player.tileArrivedAt = Date.now()
+      }
+    }, result.totalMs)
+  }
+
+  private pickSpawn(): TilePos {
+    const list = this.deps.map.spawnPoints
+    if (list.length === 0) return { x: 1, y: 1 }
+    const i = this.spawnCursor % list.length
+    this.spawnCursor++
+    return list[i]!
   }
 }
 
 /**
- * Sala instanciada por slug. Requiere ticket emitido por Laravel.
+ * Sala instanciada por slug. Requiere ticket. Para SW-03 hereda el movement
+ * del lobby; el map lo define el caller (podra ser distinto en v1.1).
  */
 export class RoomRoom extends Room<LobbyState> {
   public static readonly MAX_CLIENTS = 20

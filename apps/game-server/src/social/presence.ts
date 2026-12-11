@@ -112,8 +112,46 @@ export class PresenceTracker {
     return this.redis.scard(`presence:user:${userId}:sessions`)
   }
 
-  async membersInRoom(roomScope: string): Promise<string[]> {
-    return this.redis.smembers(`presence:room:${roomScope}:members`)
+  /**
+   * Listado de miembros de una sala. Por defecto retorna el SET crudo.
+   *
+   * Con `prune: true`, cruza cada member contra su session_set y remueve los
+   * que no tengan ninguna sesion viva (sesiones expiradas por TTL sin
+   * sessionLeave explicito, fantasmas tras crash del cliente).
+   */
+  async membersInRoom(roomScope: string, opts: { prune?: boolean } = {}): Promise<string[]> {
+    const key = `presence:room:${roomScope}:members`
+    const members = await this.redis.smembers(key)
+    if (!opts.prune || members.length === 0) return members
+
+    const alive: string[] = []
+    const dead: string[] = []
+    for (const uid of members) {
+      const n = await this.redis.scard(`presence:user:${uid}:sessions`)
+      if (n > 0) {
+        alive.push(uid)
+      } else {
+        dead.push(uid)
+      }
+    }
+    if (dead.length > 0) {
+      await this.redis.srem(key, ...dead)
+      for (const uid of dead) {
+        await this.redis.del(`presence:user:${uid}:state`)
+      }
+    }
+
+    return alive
+  }
+
+  /**
+   * Barrido defensivo de todas las salas conocidas que nos pasen.
+   * El Node lo llama cada N segundos desde un timer.
+   */
+  async pruneRoomMembers(roomScopes: string[]): Promise<void> {
+    for (const scope of roomScopes) {
+      await this.membersInRoom(scope, { prune: true })
+    }
   }
 
   private async recomputeUserState(userId: string): Promise<void> {

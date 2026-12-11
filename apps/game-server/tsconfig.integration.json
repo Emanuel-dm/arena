@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "dist/tests-integration",
+    "rootDir": ".",
+    "sourceMap": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "types": ["node"]
+  },
+  "include": ["tests/integration/harness.ts", "src/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

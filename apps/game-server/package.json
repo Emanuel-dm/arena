@@ -5,24 +5,27 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && mkdir -p dist/world/maps && cp src/world/maps/*.json dist/world/maps/",
+    "build:integration": "tsc -p tsconfig.integration.json && mkdir -p dist/tests-integration/src/world/maps && cp src/world/maps/*.json dist/tests-integration/src/world/maps/",
     "start": "node dist/index.js",
-    "test": "vitest run",
+    "test": "pnpm build:integration && vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "eslint \"src/**/*.ts\" --config ../../eslint.config.mjs"
   },
   "dependencies": {
+    "@arena/game-protocol": "workspace:*",
     "@colyseus/core": "0.16.4",
     "@colyseus/schema": "3.0.29",
     "@colyseus/ws-transport": "0.16.4",
-    "colyseus": "0.16.4",
     "chess.js": "1.0.0-beta.8",
+    "colyseus": "0.16.4",
     "ioredis": "5.4.1",
     "jose": "5.9.6",
     "pino": "9.5.0"
   },
   "devDependencies": {
     "@types/node": "22.10.2",
+    "colyseus.js": "0.16.5",
     "tsx": "4.19.2",
     "typescript": "5.7.2",
     "vitest": "2.1.8"

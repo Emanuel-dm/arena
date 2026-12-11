@@ -13,6 +13,9 @@
     "lint": "eslint \"src/**/*.{ts,vue}\" --config ../../eslint.config.mjs"
   },
   "dependencies": {
+    "@arena/game-protocol": "workspace:^",
+    "colyseus.js": "0.16.5",
+    "phaser": "3.87.0",
     "pinia": "2.3.0",
     "vue": "3.5.13",
     "vue-router": "4.5.0"

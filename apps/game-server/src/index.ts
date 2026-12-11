@@ -1,10 +1,12 @@
 import { createServer } from 'node:http'
+import { resolve } from 'node:path'
 import { Server } from 'colyseus'
 import { WebSocketTransport } from '@colyseus/ws-transport'
 import { pino } from 'pino'
 import { jwtVerifierFromEnv } from './auth/jwt'
 import { redisFromEnv } from './infrastructure/redis'
 import { LobbyRoom, RoomRoom, type LobbyRoomDeps } from './rooms/LobbyRoom'
+import { loadMapFromFile } from './world/MapLoader'
 
 const log = pino({ name: 'arena-game-server' })
 
@@ -26,15 +28,22 @@ export const gameServer = new Server({
 })
 
 if (process.env.NODE_ENV !== 'test') {
+  const mapPath = resolve(__dirname, 'world/maps/lobby-v1.json')
+  const map = loadMapFromFile(mapPath)
+
   const deps: LobbyRoomDeps = {
     verifier: jwtVerifierFromEnv(),
     redis: redisFromEnv(),
+    map,
   }
 
   gameServer.define('lobby', LobbyRoom, { deps })
   gameServer.define('room', RoomRoom, { deps }).filterBy(['slug'])
 
   httpServer.listen(port, host, () => {
-    log.info({ host, port }, 'arena-game-server listening')
+    log.info(
+      { host, port, mapName: map.name, mapVersion: map.version },
+      'arena-game-server listening',
+    )
   })
 }
