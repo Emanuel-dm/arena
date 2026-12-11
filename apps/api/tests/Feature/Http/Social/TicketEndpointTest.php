@@ -38,19 +38,16 @@ final class TicketEndpointTest extends TestCase
         $this->postJson('/api/v1/ws/lobby/ticket')->assertStatus(401);
     }
 
-    public function test_lobby_ticket_returns_opaque_ticket_bound_to_user(): void
+    public function test_lobby_endpoint_returns_discovery_without_secret(): void
     {
         $alice = $this->makeUser('ticket_alice');
 
-        $response = $this->actingAsUser($alice)
+        $this->actingAsUser($alice)
             ->postJson('/api/v1/ws/lobby/ticket')
             ->assertStatus(200)
-            ->assertJsonStructure(['ticket', 'expires_in', 'ws_url']);
-
-        $ticket = $response->json('ticket');
-        $svc = app(TicketService::class);
-
-        $this->assertSame($alice->id, $svc->consume('lobby', $ticket));
+            ->assertJsonStructure(['ws_url', 'authorization' => ['kind', 'header', 'hint'], 'user_id'])
+            ->assertJsonPath('authorization.kind', 'jwt')
+            ->assertJsonMissing(['ticket']);
     }
 
     public function test_room_ticket_rejected_for_non_viewer(): void

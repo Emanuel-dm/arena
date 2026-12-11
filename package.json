@@ -8,7 +8,7 @@
     "dev:web": "pnpm --filter @arena/web dev",
     "dev:game": "pnpm --filter @arena/game-server dev",
     "build": "pnpm -r --if-present build",
-    "test": "pnpm -r --if-present test",
+    "test": "pnpm --filter @arena/game-protocol build && pnpm -r --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "pnpm -r --if-present lint",
     "format": "prettier --write \"**/*.{ts,vue,json,md,yml,yaml}\" --ignore-path .gitignore",

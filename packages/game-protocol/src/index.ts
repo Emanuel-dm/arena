@@ -1,5 +1,5 @@
 // WebSocket / Colyseus message contracts between @arena/web and @arena/game-server.
-export const GAME_PROTOCOL_VERSION = '0.0.0'
+export const GAME_PROTOCOL_VERSION = '1.0.0'
 
 export type RealtimeEvent =
   | 'lobby.join'
@@ -14,3 +14,5 @@ export type RealtimeEvent =
   | 'room.join'
   | 'room.leave'
   | 'room.state'
+
+export * from './world'

@@ -102,4 +102,28 @@ describe('PresenceTracker', () => {
     const members = await tracker.membersInRoom('lobby')
     expect(members.sort()).toEqual(['u1', 'u2'])
   })
+
+  it('prune removes ghost users whose sessions all expired', async () => {
+    await tracker.sessionJoin({ sessionId: 's1', userId: 'u1', roomScope: 'lobby' })
+    await tracker.sessionJoin({ sessionId: 's2', userId: 'u2', roomScope: 'lobby' })
+
+    // Simular que las sesiones de u1 "expiraron por TTL" sin leave explicito.
+    // Sesiones hash y set van. Pero el SET de miembros de la sala sigue teniendo u1.
+    await (tracker as unknown as { redis: { del: (k: string) => Promise<number> } }).redis.del(
+      'presence:session:s1',
+    )
+    await (tracker as unknown as { redis: { del: (k: string) => Promise<number> } }).redis.del(
+      'presence:user:u1:sessions',
+    )
+
+    const dirty = await tracker.membersInRoom('lobby')
+    expect(dirty.sort()).toEqual(['u1', 'u2'])
+
+    const pruned = await tracker.membersInRoom('lobby', { prune: true })
+    expect(pruned).toEqual(['u2'])
+
+    // Y despues del prune, el set en Redis refleja la realidad.
+    const after = await tracker.membersInRoom('lobby')
+    expect(after).toEqual(['u2'])
+  })
 })
