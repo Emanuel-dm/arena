@@ -4,6 +4,7 @@ import { Server } from 'colyseus'
 import { WebSocketTransport } from '@colyseus/ws-transport'
 import { pino } from 'pino'
 import { jwtVerifierFromEnv } from './auth/jwt'
+import { BatchSender } from './chat/BatchSender'
 import { redisFromEnv } from './infrastructure/redis'
 import { LobbyRoom, RoomRoom, type LobbyRoomDeps } from './rooms/LobbyRoom'
 import { loadMapFromFile } from './world/MapLoader'
@@ -31,10 +32,17 @@ if (process.env.NODE_ENV !== 'test') {
   const mapPath = resolve(__dirname, 'world/maps/lobby-v1.json')
   const map = loadMapFromFile(mapPath)
 
+  const batch = BatchSender.fromEnv()
+  batch.start()
+
   const deps: LobbyRoomDeps = {
     verifier: jwtVerifierFromEnv(),
     redis: redisFromEnv(),
     map,
+    chatBatch: batch,
+    // Placeholder de blocksOf: query vacio v1. SW-04.3 reemplaza por un cliente
+    // que consulta /internal/social/blocks/{user_id} con TTL cache.
+    blocksOf: async () => new Set<string>(),
   }
 
   gameServer.define('lobby', LobbyRoom, { deps })

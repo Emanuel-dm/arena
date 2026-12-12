@@ -2,8 +2,18 @@ import type { AuthContext, Client } from '@colyseus/core'
 import { Room } from '@colyseus/core'
 import type Redis from 'ioredis'
 import { Schema, MapSchema, type } from '@colyseus/schema'
-import type { ClientMessage, Direction8, TilePos, WorldMap } from '@arena/game-protocol'
+import type {
+  ChatMessageDelivered,
+  ChatRejected,
+  ChatSendMessage,
+  ClientMessage,
+  Direction8,
+  TilePos,
+  WorldMap,
+} from '@arena/game-protocol'
 import type { JwtVerifier, AuthedUser } from '../auth/jwt'
+import type { BatchSender } from '../chat/BatchSender'
+import { ChatHandler, type SessionPeerView } from '../chat/ChatHandler'
 import { PresenceTracker } from '../social/presence'
 import { DestinationRateLimiter, MovementService, directionBetween } from '../world/MovementService'
 import { RoomAuthorizer } from './RoomAuthorizer'
@@ -30,6 +40,9 @@ export interface LobbyRoomDeps {
   map: WorldMap
   presence?: PresenceTracker
   usernameLoader?: (userId: string) => Promise<string>
+  /** Chat: sink hacia Laravel + resolver de bloqueos. Opcional para no romper tests antiguos. */
+  chatBatch?: Pick<BatchSender, 'push'>
+  blocksOf?: (senderId: string) => Promise<ReadonlySet<string>>
 }
 
 /**
@@ -45,6 +58,7 @@ export class LobbyRoom extends Room<LobbyState> {
   private movement!: MovementService
   private limiters = new Map<string, DestinationRateLimiter>()
   private spawnCursor = 0
+  private chat: ChatHandler | null = null
 
   public async onCreate(options: { deps: LobbyRoomDeps }): Promise<void> {
     this.deps = options.deps
@@ -54,8 +68,16 @@ export class LobbyRoom extends Room<LobbyState> {
     this.maxClients = LobbyRoom.MAX_CLIENTS
     this.state = new LobbyState()
 
+    if (this.deps.chatBatch && this.deps.blocksOf) {
+      this.chat = new ChatHandler(this.deps.chatBatch, this.deps.blocksOf)
+    }
+
     this.onMessage('move', (client, message: ClientMessage) => {
       void this.handleMove(client, message)
+    })
+
+    this.onMessage('chat.send', (client, message: ChatSendMessage) => {
+      void this.handleChat(client, message)
     })
   }
 
@@ -98,7 +120,55 @@ export class LobbyRoom extends Room<LobbyState> {
   public async onLeave(client: Client): Promise<void> {
     this.state.players.delete(client.sessionId)
     this.limiters.delete(client.sessionId)
+    this.chat?.dispose(client.sessionId)
     await this.presenceTracker.sessionLeave(client.sessionId)
+  }
+
+  private async handleChat(client: Client, message: ChatSendMessage): Promise<void> {
+    if (!this.chat) return
+    const player = this.state.players.get(client.sessionId)
+    if (!player) return
+
+    const peers: SessionPeerView[] = []
+    this.state.players.forEach((p, sid) => {
+      peers.push({ sessionId: sid, userId: p.userId, username: p.username })
+    })
+
+    const result = await this.chat.handle({
+      message,
+      scope: 'lobby',
+      sender: { sessionId: client.sessionId, userId: player.userId, username: player.username },
+      peers,
+      roomId: null,
+    })
+
+    if (!result.accepted) {
+      const rej: ChatRejected = {
+        type: 'chat.rejected',
+        reason: result.reason,
+        nonce: message.nonce,
+      }
+      client.send('chat.rejected', rej)
+      return
+    }
+
+    const delivered: ChatMessageDelivered = {
+      type: 'chat.message',
+      id: result.messageId,
+      scope: result.scope,
+      senderId: result.senderId,
+      senderUsername: result.senderUsername,
+      body: result.body,
+      // Mentions resueltas server-side por Laravel; el broadcast realtime
+      // no las carga aun (seria otra round-trip). El cliente puede hacer
+      // fetch de ultimos mensajes al API para obtenerlas.
+      mentions: [],
+      sentAtMs: result.sentAtMs,
+    }
+    for (const sessionId of result.recipients) {
+      const target = this.clients.find((c) => c.sessionId === sessionId)
+      target?.send('chat.message', delivered)
+    }
   }
 
   private handleMove(client: Client, message: ClientMessage): void {

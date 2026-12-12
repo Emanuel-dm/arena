@@ -12,6 +12,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Social\CreateReportRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
 
 final class ReportController extends Controller
@@ -45,14 +47,33 @@ final class ReportController extends Controller
             return response()->json(['message' => 'cannot_report_self'], Response::HTTP_UNPROCESSABLE_ENTITY);
         }
 
-        $r = UserReport::create([
-            'reporter_id' => $me->id,
-            'reported_id' => $reported->id,
-            'category' => ReportCategory::from((string) $request->input('category')),
-            'notes' => $request->input('notes'),
-            'evidence_message_id' => $request->input('evidence_message_id'),
-            'status' => ReportStatus::Open,
-        ]);
+        $r = DB::transaction(function () use ($me, $reported, $request) {
+            $r = UserReport::create([
+                'reporter_id' => $me->id,
+                'reported_id' => $reported->id,
+                'category' => ReportCategory::from((string) $request->input('category')),
+                'notes' => $request->input('notes'),
+                'evidence_message_id' => $request->input('evidence_message_id'),
+                'status' => ReportStatus::Open,
+            ]);
+
+            // Precision B: al referenciar evidencia, setear retention_hold_until
+            // baseline = now + evidence_hold_seconds (default 30 dias). Solo
+            // extiende (nunca reduce) el hold existente.
+            if (is_string($r->evidence_message_id)) {
+                $holdUntil = Carbon::now('UTC')
+                    ->addSeconds((int) config('arena.chat.retention.evidence_hold_seconds', 2_592_000));
+                DB::table('chat_messages')
+                    ->where('id', $r->evidence_message_id)
+                    ->where(function ($q) use ($holdUntil) {
+                        $q->whereNull('retention_hold_until')
+                            ->orWhere('retention_hold_until', '<', $holdUntil);
+                    })
+                    ->update(['retention_hold_until' => $holdUntil]);
+            }
+
+            return $r;
+        });
 
         return response()->json([
             'id' => $r->id,
