@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Http\Controllers\Internal\BlocksLookupController;
 use App\Http\Controllers\Internal\ChatBatchController;
+use App\Http\Controllers\Internal\RoomLookupController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -20,4 +21,11 @@ Route::post('chat/batch', ChatBatchController::class)
  */
 Route::get('social/blocks/{user}', [BlocksLookupController::class, 'show'])
     ->whereUuid('user')
+    ->middleware('throttle:600,1');
+
+/*
+ | Resolver slug de sala -> UUID (requerido para FK de chat_messages.room_id).
+ | Node lo consulta una vez por RoomRoom.onCreate y cachea.
+ */
+Route::get('social/rooms/{slug}', [RoomLookupController::class, 'show'])
     ->middleware('throttle:600,1');

@@ -41,12 +41,25 @@ if (process.env.NODE_ENV !== 'test') {
     ttlMs: Number(process.env.ARENA_BLOCKS_TTL_MS ?? 60_000),
   })
 
+  const apiBase = process.env.ARENA_INTERNAL_API_URL ?? 'http://127.0.0.1:8000'
+  const resolveRoomId = async (slug: string): Promise<string | null> => {
+    try {
+      const res = await fetch(`${apiBase}/internal/social/rooms/${encodeURIComponent(slug)}`)
+      if (!res.ok) return null
+      const payload = (await res.json()) as { id?: unknown }
+      return typeof payload.id === 'string' ? payload.id : null
+    } catch {
+      return null
+    }
+  }
+
   const deps: LobbyRoomDeps = {
     verifier: jwtVerifierFromEnv(),
     redis: redisFromEnv(),
     map,
     chatBatch: batch,
     blocksOf: (userId) => blocks.blocksOf(userId),
+    resolveRoomId,
   }
 
   gameServer.define('lobby', LobbyRoom, { deps })

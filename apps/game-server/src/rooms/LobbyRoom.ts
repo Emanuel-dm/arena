@@ -43,6 +43,8 @@ export interface LobbyRoomDeps {
   /** Chat: sink hacia Laravel + resolver de bloqueos. Opcional para no romper tests antiguos. */
   chatBatch?: Pick<BatchSender, 'push'>
   blocksOf?: (senderId: string) => Promise<ReadonlySet<string>>
+  /** Resuelve slug -> uuid consultando /internal/social/rooms/{slug}. Para RoomRoom. */
+  resolveRoomId?: (slug: string) => Promise<string | null>
 }
 
 /**
@@ -237,6 +239,7 @@ export class RoomRoom extends Room<LobbyState> {
   private presenceTracker!: PresenceTracker
   private authorizer!: RoomAuthorizer
   private roomSlug!: string
+  private dbRoomId: string | null = null
   private chat: ChatHandler | null = null
 
   public async onCreate(options: {
@@ -248,8 +251,14 @@ export class RoomRoom extends Room<LobbyState> {
     this.presenceTracker = this.deps.presence ?? new PresenceTracker(this.deps.redis)
     this.authorizer = new RoomAuthorizer(this.deps.verifier, this.deps.redis)
     this.roomSlug = options.slug ?? ''
+    this.dbRoomId = options.roomId ?? null
     this.maxClients = RoomRoom.MAX_CLIENTS
     this.state = new LobbyState()
+
+    // Resolver UUID del slug para habilitar persistencia (SW-04.4).
+    if (this.dbRoomId === null && this.roomSlug !== '' && this.deps.resolveRoomId) {
+      this.dbRoomId = await this.deps.resolveRoomId(this.roomSlug).catch(() => null)
+    }
 
     if (this.deps.chatBatch && this.deps.blocksOf) {
       this.chat = new ChatHandler(this.deps.chatBatch, this.deps.blocksOf)
@@ -301,19 +310,17 @@ export class RoomRoom extends Room<LobbyState> {
       peers.push({ sessionId: sid, userId: p.userId, username: p.username })
     })
 
-    // Persistencia espera UUID en room_id — v1 usa el slug como token nominal
-    // para correlacionar en history (ChatBatchPersister persiste lo que le llega;
-    // en SW-04.4 se cambia por el UUID real resolviendo Rooms.slug -> id si
-    // es necesario para conservar integridad con ON DELETE del schema).
-    // En este PR mandamos null para no fallar la FK; el historico de sala
-    // se amplia en la siguiente iteracion.
+    // Si resolvimos el UUID de la sala, la persistencia funciona con FK valida.
+    // Si no (deps.resolveRoomId no provisto o resolucion fallo), seguimos con
+    // chat realtime pero sin persist, para no romper el batch con FK errors.
+    const canPersist = this.dbRoomId !== null
     const result = await this.chat.handle({
       message,
       scope: 'room',
       sender: { sessionId: client.sessionId, userId: player.userId, username: player.username },
       peers,
-      roomId: null,
-      persist: false, // ver JSDoc de RoomRoom.handleChat
+      roomId: this.dbRoomId,
+      persist: canPersist,
     })
 
     if (!result.accepted) {
