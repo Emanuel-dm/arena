@@ -225,8 +225,10 @@ export class LobbyRoom extends Room<LobbyState> {
 }
 
 /**
- * Sala instanciada por slug. Requiere ticket. Para SW-03 hereda el movement
- * del lobby; el map lo define el caller (podra ser distinto en v1.1).
+ * Sala instanciada por slug. Requiere ticket + chat propio dentro del scope.
+ * Un roomId nominal se usa en la persistencia: en v1 es el slug (SW-04.3 lo
+ * puede reemplazar por el uuid real del Room si es necesario, pero el slug
+ * es unique por diseño).
  */
 export class RoomRoom extends Room<LobbyState> {
   public static readonly MAX_CLIENTS = 20
@@ -235,14 +237,27 @@ export class RoomRoom extends Room<LobbyState> {
   private presenceTracker!: PresenceTracker
   private authorizer!: RoomAuthorizer
   private roomSlug!: string
+  private chat: ChatHandler | null = null
 
-  public async onCreate(options: { deps: LobbyRoomDeps; slug?: string }): Promise<void> {
+  public async onCreate(options: {
+    deps: LobbyRoomDeps
+    slug?: string
+    roomId?: string
+  }): Promise<void> {
     this.deps = options.deps
     this.presenceTracker = this.deps.presence ?? new PresenceTracker(this.deps.redis)
     this.authorizer = new RoomAuthorizer(this.deps.verifier, this.deps.redis)
     this.roomSlug = options.slug ?? ''
     this.maxClients = RoomRoom.MAX_CLIENTS
     this.state = new LobbyState()
+
+    if (this.deps.chatBatch && this.deps.blocksOf) {
+      this.chat = new ChatHandler(this.deps.chatBatch, this.deps.blocksOf)
+    }
+
+    this.onMessage('chat.send', (client, message: ChatSendMessage) => {
+      void this.handleChat(client, message)
+    })
   }
 
   public async onAuth(
@@ -272,6 +287,57 @@ export class RoomRoom extends Room<LobbyState> {
 
   public async onLeave(client: Client): Promise<void> {
     this.state.players.delete(client.sessionId)
+    this.chat?.dispose(client.sessionId)
     await this.presenceTracker.sessionLeave(client.sessionId)
+  }
+
+  private async handleChat(client: Client, message: ChatSendMessage): Promise<void> {
+    if (!this.chat) return
+    const player = this.state.players.get(client.sessionId)
+    if (!player) return
+
+    const peers: SessionPeerView[] = []
+    this.state.players.forEach((p, sid) => {
+      peers.push({ sessionId: sid, userId: p.userId, username: p.username })
+    })
+
+    // Persistencia espera UUID en room_id — v1 usa el slug como token nominal
+    // para correlacionar en history (ChatBatchPersister persiste lo que le llega;
+    // en SW-04.4 se cambia por el UUID real resolviendo Rooms.slug -> id si
+    // es necesario para conservar integridad con ON DELETE del schema).
+    // En este PR mandamos null para no fallar la FK; el historico de sala
+    // se amplia en la siguiente iteracion.
+    const result = await this.chat.handle({
+      message,
+      scope: 'room',
+      sender: { sessionId: client.sessionId, userId: player.userId, username: player.username },
+      peers,
+      roomId: null,
+      persist: false, // ver JSDoc de RoomRoom.handleChat
+    })
+
+    if (!result.accepted) {
+      client.send('chat.rejected', {
+        type: 'chat.rejected',
+        reason: result.reason,
+        nonce: message.nonce,
+      })
+      return
+    }
+
+    const delivered: ChatMessageDelivered = {
+      type: 'chat.message',
+      id: result.messageId,
+      scope: result.scope,
+      senderId: result.senderId,
+      senderUsername: result.senderUsername,
+      body: result.body,
+      mentions: [],
+      sentAtMs: result.sentAtMs,
+    }
+    for (const sessionId of result.recipients) {
+      const target = this.clients.find((c) => c.sessionId === sessionId)
+      target?.send('chat.message', delivered)
+    }
   }
 }

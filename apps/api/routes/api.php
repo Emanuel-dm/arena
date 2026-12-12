@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\Social\BlockController;
+use App\Http\Controllers\Api\V1\Social\ChatController;
 use App\Http\Controllers\Api\V1\Social\FriendshipController;
 use App\Http\Controllers\Api\V1\Social\InvitationController;
 use App\Http\Controllers\Api\V1\Social\ProfileController;
@@ -74,5 +75,10 @@ Route::prefix('v1')->group(function (): void {
         // Tickets de WebSocket (SW-02)
         Route::post('ws/lobby/ticket', [TicketController::class, 'lobby'])->middleware('throttle:60,1');
         Route::post('ws/rooms/{room:slug}/ticket', [TicketController::class, 'room'])->middleware('throttle:60,1');
+
+        // Chat (SW-04.3)
+        Route::post('chat/direct', [ChatController::class, 'sendDirect'])->middleware('throttle:60,1');
+        Route::get('chat/direct/{username}', [ChatController::class, 'historyDirect']);
+        Route::get('rooms/{room:slug}/chat', [ChatController::class, 'historyRoom']);
     });
 });

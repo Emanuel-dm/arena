@@ -63,6 +63,12 @@ export class ChatHandler {
     peers: ReadonlyArray<SessionPeerView>
     roomId: string | null
     nowMs?: number
+    /**
+     * Si es false, no se encola para persistencia asincrona (solo fan-out).
+     * Util para scope=room en SW-04.3: la persistencia de salas requiere
+     * resolver slug -> uuid; se implementa en SW-04.4.
+     */
+    persist?: boolean
   }): Promise<ChatResult> {
     const now = args.nowMs ?? Date.now()
     const { message, scope, sender, peers, roomId } = args
@@ -108,16 +114,18 @@ export class ChatHandler {
     const messageId = randomUUID()
     const sentAtMs = now
 
-    // Enqueue para persistencia asincrona.
-    this.batch.push({
-      id: messageId,
-      scope,
-      sender_id: sender.userId,
-      room_id: scope === 'room' ? roomId : null,
-      recipient_id: null,
-      body,
-      sent_at_ms: sentAtMs,
-    })
+    // Enqueue para persistencia asincrona (salvo opt-out explicito).
+    if (args.persist !== false) {
+      this.batch.push({
+        id: messageId,
+        scope,
+        sender_id: sender.userId,
+        room_id: scope === 'room' ? roomId : null,
+        recipient_id: null,
+        body,
+        sent_at_ms: sentAtMs,
+      })
+    }
 
     return {
       accepted: true,
