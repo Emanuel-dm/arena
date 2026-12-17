@@ -121,7 +121,7 @@ Do not generate the entire application in one operation.
 
 ## Branching and PRs
 
-- `main`: production-grade. PR required by project workflow. GitHub branch protection and required status checks are pending activation; never push directly to `main` regardless of repository settings.
+- `main`: production-grade. GitHub branch protection is active: PR + 1 approving review required, force pushes and deletions disabled. Required status checks are not yet wired; CI passing is enforced by workflow, not by GitHub. Never push directly to `main` regardless of repository settings.
 - `develop`: integration line, kept in sync with `main`.
 - `feature/<slug>`: one per hito/sub-fase. Push → open PR against `main`. Never force-push shared branches.
 - Never push directly to `main`. Never use `git reset --hard` or `--no-verify` on shared branches.

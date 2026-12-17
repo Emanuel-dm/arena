@@ -118,7 +118,7 @@ Trabajar los 7 ítems de §3 en orden de impacto.
 | Esperando                                                               | De quién                | Desde      | Impacto si se demora                                                                                  |
 | ----------------------------------------------------------------------- | ----------------------- | ---------- | ----------------------------------------------------------------------------------------------------- |
 | Decisión sobre SW-05 vs Chess Engine                                    | Owner                   | 2026-12-17 | Ninguno operativo; sin esto no arranco la próxima fase.                                               |
-| Activación de branch protection + required PR + status checks en `main` | Owner / GitHub Settings | —          | Riesgo: un push directo accidental podría skipear review. Hoy el flujo está respetado por disciplina. |
+| Wire required status checks (CI) sobre `main`                           | Owner / GitHub Settings | —          | Hoy branch protection ya exige PR + 1 review (verificado 2026-12-17). Falta que GitHub exija CI verde como gate antes del merge.                              |
 | Instalación de Docker en el VPS (opcional)                              | Owner                   | 2026-12-10 | Hoy el dev se hace con PG/Redis nativos; solo afecta reproducibilidad en onboarding.                  |
 
 ---
