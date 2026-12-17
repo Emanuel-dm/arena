@@ -1,5 +1,11 @@
 import { Client, type Room } from 'colyseus.js'
-import type { MoveRequest, PlayerSyncState } from '@arena/game-protocol'
+import type {
+  ChatMessageDelivered,
+  ChatRejected,
+  ChatSendMessage,
+  MoveRequest,
+  PlayerSyncState,
+} from '@arena/game-protocol'
 
 /**
  * Thin wrapper sobre colyseus.js. Expone un API tipado, reconexion best-effort,
@@ -43,6 +49,19 @@ export class RealtimeClient {
     if (!this.room) throw new Error('not joined')
     const msg: MoveRequest = { type: 'move', destination }
     this.room.send('move', msg)
+  }
+
+  sendChat(msg: ChatSendMessage): void {
+    if (!this.room) throw new Error('not joined')
+    this.room.send('chat.send', msg)
+  }
+
+  onChatMessage(cb: (m: ChatMessageDelivered) => void): void {
+    this.room?.onMessage('chat.message', cb)
+  }
+
+  onChatRejected(cb: (r: ChatRejected) => void): void {
+    this.room?.onMessage('chat.rejected', cb)
   }
 
   async leave(): Promise<void> {

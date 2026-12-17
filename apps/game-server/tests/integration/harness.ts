@@ -35,9 +35,17 @@ interface SchemaLobby {
 }
 type LobbyClientRoom = ClientRoom<SchemaLobby>
 import { JwtVerifier } from '../../src/auth/jwt'
+import { BatchSender } from '../../src/chat/BatchSender'
 import { LobbyRoom, type LobbyRoomDeps } from '../../src/rooms/LobbyRoom'
 import { PresenceTracker } from '../../src/social/presence'
 import { loadMapFromFile } from '../../src/world/MapLoader'
+
+interface ChatMsgSchema {
+  type: string
+  senderId: string
+  body: string
+  id: string
+}
 
 // Permitir override por env; default: resolver desde cwd del proceso.
 // El vitest runner spawnea con cwd = apps/game-server/, por lo que process.cwd()
@@ -118,11 +126,20 @@ async function main(): Promise<void> {
     db: 15,
     keyPrefix: 'arena-test:integration:',
   })
+  // BatchSender espia: push() mete en pushed[] sin hablar con Laravel.
+  const pushed: unknown[] = []
+  const fakeBatch: Pick<BatchSender, 'push'> = {
+    push: (m) => pushed.push(m),
+  }
+
   const deps: LobbyRoomDeps = {
     verifier,
     redis,
     map,
     presence: new PresenceTracker(redis),
+    chatBatch: fakeBatch,
+    // Para integration v1, nadie bloquea a nadie.
+    blocksOf: async () => new Set<string>(),
   }
 
   const httpServer = createServer()
@@ -192,6 +209,50 @@ async function main(): Promise<void> {
         .sort()
       if (!ids.includes('user-two-1') || !ids.includes('user-two-2')) {
         fail('both users should be visible to each other: ' + JSON.stringify(ids))
+      }
+
+      await room1.leave()
+      await room2.leave()
+    }
+
+    // ---- Scenario D: chat real via WS + batch encolado ----
+    {
+      const t1 = await makeToken('user-chat-a')
+      const t2 = await makeToken('user-chat-b')
+      const c1 = new ColyseusClient(`ws://127.0.0.1:${port}`)
+      const c2 = new ColyseusClient(`ws://127.0.0.1:${port}`)
+
+      const room1 = (await c1.joinOrCreate('lobby', { token: t1 })) as LobbyClientRoom
+      const room2 = (await c2.joinOrCreate('lobby', { token: t2 })) as LobbyClientRoom
+
+      const received: ChatMsgSchema[] = []
+      ;(
+        room2 as unknown as {
+          onMessage(name: string, cb: (m: unknown) => void): void
+        }
+      ).onMessage('chat.message', (m: unknown) => {
+        received.push(m as ChatMsgSchema)
+      })
+
+      // Esperar a que ambos esten en el schema (handshake completo).
+      await waitFor(
+        () => (room1.state?.players?.size ?? 0) >= 2 && (room2.state?.players?.size ?? 0) >= 2,
+        5000,
+      )
+
+      const pushedBefore = pushed.length
+      ;(room1 as unknown as { send(name: string, data: unknown): void }).send('chat.send', {
+        type: 'chat.send',
+        scope: 'lobby',
+        body: 'hola room2!',
+      })
+
+      await waitFor(
+        () => received.some((m) => m.body === 'hola room2!' && m.senderId === 'user-chat-a'),
+        3000,
+      )
+      if (pushed.length <= pushedBefore) {
+        fail('batch sink no recibio el mensaje')
       }
 
       await room1.leave()

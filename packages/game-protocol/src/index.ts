@@ -16,3 +16,4 @@ export type RealtimeEvent =
   | 'room.state'
 
 export * from './world'
+export * from './chat'

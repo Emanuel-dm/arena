@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import Phaser from 'phaser'
-import type { WorldMap } from '@arena/game-protocol'
+import type { ChatSendMessage, WorldMap } from '@arena/game-protocol'
 import { LobbyScene } from '@/game/LobbyScene'
 import { RealtimeClient } from '@/modules/world/services/realtime'
+import { useChatStore } from '@/modules/world/stores/useChatStore'
+import ChatPanel from '@/modules/world/components/ChatPanel.vue'
 
 /**
  * Montaje de Phaser dentro de Vue. El wrapper es responsable de:
@@ -25,11 +27,19 @@ const canvasHost = ref<HTMLDivElement | null>(null)
 let phaserGame: Phaser.Game | null = null
 let realtime: RealtimeClient | null = null
 const connectionError = ref<string | null>(null)
+const chat = useChatStore()
+
+function sendChat(msg: ChatSendMessage): void {
+  realtime?.sendChat(msg)
+}
 
 onMounted(async () => {
   realtime = new RealtimeClient({ wsUrl: props.wsUrl, token: props.token })
   try {
     const room = await realtime.joinLobby()
+
+    realtime.onChatMessage((m) => chat.append(m))
+    realtime.onChatRejected((r) => chat.rejection(r))
 
     phaserGame = new Phaser.Game({
       type: Phaser.AUTO,
@@ -63,6 +73,7 @@ onBeforeUnmount(async () => {
   <div class="world-wrapper">
     <div ref="canvasHost" class="world-canvas" />
     <p v-if="connectionError" class="world-error">Connection error: {{ connectionError }}</p>
+    <ChatPanel :send="sendChat" />
   </div>
 </template>
 
