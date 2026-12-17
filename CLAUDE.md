@@ -11,7 +11,7 @@ Build a production-oriented social skill gaming platform with:
 - Laravel business API.
 - Node.js + Colyseus authoritative game server.
 - PostgreSQL.
-- Redis (shared VPS instance, isolated by DB index + `arena:` prefix).
+- Redis (shared VPS instance, logically namespaced by DB index and `arena:` prefix; not a security isolation boundary).
 - Asymmetric JWT authentication (RS256).
 - Chess Blitz competitive engine.
 - Hybrid social world.
@@ -34,9 +34,11 @@ In this order:
 
 Never claim a feature is complete unless it passes its acceptance tests.
 
+If any document conflicts with another, stop and report the conflict. Do not silently choose an interpretation. The approved Architecture Pack, approved RFCs and current implementation status must be reconciled before coding.
+
 ## Current state (summary)
 
-Through **SW-04.4 — Chat & Retention** on `main`. Refresh from [`STATUS.md`](STATUS.md).
+Latest verified implementation: **SW-04.4 — Chat & Retention**, merged into `main`. Always verify the actual repository state and [`STATUS.md`](STATUS.md) before making implementation decisions.
 
 - Identity Core v1.1: users, JWT RS256, refresh tokens with families and reuse detection.
 - Social Foundation: profiles, friendships, blocks, rooms, invitations, reports.
@@ -64,7 +66,7 @@ HMAC pipe Node↔Laravel (`/internal/chat/batch`): canonical METHOD+PATH+TS+NONC
 
 Retention: lobby 24h, room (life + 7d grace), DM 30d. `retention_hold_until` extends via reports; purge workers never touch messages tied to open reports.
 
-UTC transversal: all timestamps, HMAC windows, nonce TTLs and worker thresholds in UTC. Laravel `app.timezone=UTC` is fixed (not from env).
+UTC transversal: all persisted timestamps, timestamp comparisons, HMAC validity windows and retention calculations use UTC. Redis TTLs are duration-based and must be configured consistently with the corresponding expiration policies. Laravel `app.timezone=UTC` is fixed (not from env).
 
 Architecture:
 
@@ -80,6 +82,10 @@ Explicit exclusions (not now):
 - Native mobile applications.
 - Horizontal scaling.
 - Chess, matchmaking, finance (chess arrives after Social World closes).
+
+SW-05 is the recommended next phase. Chess Engine v1.0 may only begin after the owner explicitly approves its RFC and the required Social World readiness criteria have been satisfied.
+
+The financial domain is part of the long-term product architecture. Its implementation is restricted to sandbox mode until explicitly authorized. No real-money functionality is permitted.
 
 ## Engineering principles
 
@@ -115,7 +121,7 @@ Do not generate the entire application in one operation.
 
 ## Branching and PRs
 
-- `main`: production-grade. Protected: PR required.
+- `main`: production-grade. PR required by project workflow. GitHub branch protection and required status checks are pending activation; never push directly to `main` regardless of repository settings.
 - `develop`: integration line, kept in sync with `main`.
 - `feature/<slug>`: one per hito/sub-fase. Push → open PR against `main`. Never force-push shared branches.
 - Never push directly to `main`. Never use `git reset --hard` or `--no-verify` on shared branches.
