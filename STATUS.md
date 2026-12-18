@@ -1,10 +1,11 @@
 # THE ARENA — STATUS
 
-| Fecha                | 2026-12-17                                                   |
-| -------------------- | ------------------------------------------------------------ |
-| Rama estable         | `main` ≡ `develop` ≡ `e947bdc`                               |
-| Último hito mergeado | SW-04 Chat & Retention (completo)                            |
-| Esperando            | Revisión arquitectónica para abrir SW-05 o Chess Engine v1.0 |
+| Fecha                | 2026-12-18                                                                        |
+| -------------------- | --------------------------------------------------------------------------------- |
+| Rama estable         | `main` ≡ `develop` ≡ `c36bf84`                                                    |
+| Último hito mergeado | SW-05.1 RFC (v3) + docs cleanup                                                   |
+| En curso             | SW-05.2 — Pub/sub `arena:social:events` + SocialEventsSubscriber en `feature/sw-05.2` |
+| Esperando            | Review y merge de SW-05.2 para seguir con SW-05.3 (reconexión WS)                |
 
 > Este archivo es la vista rápida del estado del proyecto. Para el detalle de cada hito, ver los RFCs en [`docs/rfcs/`](docs/rfcs/) y los commits del merge correspondiente.
 
@@ -24,6 +25,7 @@
 | SW-04.2 — Chat core + HMAC      | 2026-12-17 (PR #3)                | `b2fb7ee`             | HMAC `/internal/chat/batch` (SET NX EX nonce, UTC tolerance 300 s), MentionsResolver server-side con filtros, ChatHandler lobby con fan-out y bloqueos, retention workers (`chat:prune-lobby`, `chat:prune-direct`, `rooms:purge-expired`) con doble guarda (hold + NOT IN reports abiertos), ChatPanel.vue con v-text safe rendering |
 | SW-04.3 — Blocks + DM + history | 2026-12-17 (PR #3)                | `a93319b`             | BlocksCache (Node) con TTL 60 s y single-flight, chat en RoomRoom, POST `/api/v1/chat/direct` con 403 blocked bidireccional, históricos paginados por cursor                                                                                                                                                                          |
 | SW-04.4 — Room persist + E2E    | 2026-12-17 (PR #3)                | `87c5022`             | `/internal/social/rooms/{slug}` para resolver slug→UUID y habilitar persistencia de room chat; integration test real con dos clientes WebSocket enviando chat verificando schema sync + batch sink                                                                                                                                    |
+| SW-05.1 — RFC QA & Ops v3       | 2026-12-18 (PR #6)                | `c36bf84`             | RFC completo con 14 decisiones, 2 precisiones (identidad vs orden por cursor `(created_at, id)`, pub/sub no durable + resync), plan en 7 sub-fases, exclusiones explícitas                                                                                                                                                             |
 
 ---
 
@@ -43,12 +45,12 @@
 
 GitHub Actions (`.github/workflows/ci.yml`): services `postgres:16-alpine` + `redis:7-alpine`, jobs `structure`, `node` (typecheck + lint + test + build), `php` (phpunit contra Postgres).
 
-### Tests verdes al cierre de SW-04
+### Tests verdes en `feature/sw-05.2`
 
 | Suite                       | Count                                                                                                                           |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| phpunit                     | 196 tests / 438 assertions / 0 failures                                                                                         |
-| vitest `@arena/game-server` | 83 tests (incluye integration real `lobby-ws` con 4 escenarios: handshake+move / JWT inválido / dos clientes se ven / chat E2E) |
+| phpunit                     | 199 tests / 455 assertions / 0 failures (+3 `SocialEventPublisherTest` real contra Redis)                                      |
+| vitest `@arena/game-server` | 88 tests (+4 `SocialEventsSubscriber` integration real, +1 E2E real Laravel→Node vía `php artisan tinker`)                      |
 | vitest `@arena/web`         | 5 tests                                                                                                                         |
 | typecheck                   | 6/6 clean                                                                                                                       |
 | lint                        | 0 errors (warnings de formato tolerados)                                                                                        |
@@ -59,7 +61,7 @@ GitHub Actions (`.github/workflows/ci.yml`): services `postgres:16-alpine` + `re
 
 ## 3. Deuda técnica conocida (anotada, no blocker)
 
-1. **Invalidación push de `BlocksCache`**: hoy el Node se entera de un bloqueo nuevo al expirar el TTL de 60 s. Para invalidación inmediata, publicar en `arena:social:events` desde Laravel y suscribirse desde Node. Deadline: antes del cierre del Social World.
+1. ~~**Invalidación push de `BlocksCache`**~~ — resuelto en SW-05.2: publisher Laravel + `SocialEventsSubscriber` Node con estados `connected`/`degraded`/`resyncing`, resync completo desde Postgres al reconectar.
 2. **Admin UI Filament** para moderación de `retention_hold_until` (extend/release) y gestión de reports. Mientras tanto, se opera por SQL directo + `admin_actions` logs. Owner opcional.
 3. **Mentions inline en payload WS**: hoy el broadcast realtime envía `mentions: []`; las resueltas viven en `chat_messages.mentions_resolved` y el cliente las obtiene del histórico REST. Si se quiere en realtime, hay que resolverlas inline en Node (requiere cache de usernames).
 4. **Reconexión del cliente** (pérdida de red < 10 s) sin test explícito. SW-05 QA.

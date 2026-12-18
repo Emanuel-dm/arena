@@ -6,7 +6,8 @@ import { pino } from 'pino'
 import { jwtVerifierFromEnv } from './auth/jwt'
 import { BatchSender } from './chat/BatchSender'
 import { BlocksCache } from './chat/BlocksCache'
-import { redisFromEnv } from './infrastructure/redis'
+import { SocialEventsSubscriber } from './chat/SocialEventsSubscriber'
+import { redisFromEnv, redisSubscriberFromEnv } from './infrastructure/redis'
 import { LobbyRoom, RoomRoom, type LobbyRoomDeps } from './rooms/LobbyRoom'
 import { loadMapFromFile } from './world/MapLoader'
 
@@ -40,6 +41,20 @@ if (process.env.NODE_ENV !== 'test') {
     apiBase: process.env.ARENA_INTERNAL_API_URL ?? 'http://127.0.0.1:8000',
     ttlMs: Number(process.env.ARENA_BLOCKS_TTL_MS ?? 60_000),
   })
+
+  // Conexion dedicada para pub/sub (ioredis exige una conn separada con
+  // maxRetriesPerRequest=null).
+  const subscriberClient = redisSubscriberFromEnv()
+  const socialEvents = new SocialEventsSubscriber({
+    subscriber: subscriberClient,
+    blocksCache: blocks,
+    logger: {
+      info: (msg) => log.info({ module: 'social-events' }, String(msg)),
+      warn: (msg) => log.warn({ module: 'social-events' }, String(msg)),
+      error: (msg) => log.error({ module: 'social-events' }, String(msg)),
+    },
+  })
+  void socialEvents.start()
 
   const apiBase = process.env.ARENA_INTERNAL_API_URL ?? 'http://127.0.0.1:8000'
   const resolveRoomId = async (slug: string): Promise<string | null> => {

@@ -6,13 +6,15 @@
  * - TTL default 60s por entry.
  * - Refresca on-demand: la primera llamada por userId hace fetch; las siguientes
  *   dentro del TTL devuelven el valor cacheado.
- * - Si la fetch falla, retorna set vacio (fail-open hacia privacidad: el peer
- *   no recibe mensaje si no sabemos si bloquea? NO: mejor fail-open hacia
- *   entrega para no silenciar chat del lobby por una caida del API. El block
- *   sigue aplicando al siguiente refresh).
+ * - Si la fetch falla, retorna set vacio (fail-open hacia entrega para no
+ *   silenciar chat del lobby por una caida del API; el block vuelve a aplicar
+ *   al siguiente refresh).
  *
- * Para v1 hay solo un Node, asi que la cache es consistente. SW-04.4 puede
- * añadir invalidation push via Redis pub/sub cuando haya multi-nodo.
+ * SW-05.2: invalidation push via Redis pub/sub `arena:social:events`:
+ * - El SocialEventsSubscriber llama invalidate() ante block.created/removed.
+ * - Ante caida del pub/sub, el subscriber marca la cache en bypass y toda
+ *   lectura va directo al API con single-flight. El flag se limpia al volver
+ *   a `connected` tras resync.
  */
 
 export interface BlocksCacheConfig {
@@ -30,6 +32,7 @@ export class BlocksCache {
   private readonly cache = new Map<string, Entry>()
   private readonly inflight = new Map<string, Promise<ReadonlySet<string>>>()
   private readonly fetchImpl: typeof fetch
+  private bypass = false
 
   constructor(private readonly config: BlocksCacheConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch
@@ -37,10 +40,14 @@ export class BlocksCache {
 
   async blocksOf(userId: string): Promise<ReadonlySet<string>> {
     const now = Date.now()
-    const hit = this.cache.get(userId)
-    if (hit && hit.expiresAtMs > now) return hit.set
+    if (!this.bypass) {
+      const hit = this.cache.get(userId)
+      if (hit && hit.expiresAtMs > now) return hit.set
+    }
 
     // Single-flight: si ya hay un fetch en curso para este userId, esperarlo.
+    // Se mantiene incluso en bypass, para no martillar al API con llamadas
+    // concurrentes para el mismo usuario durante un resync.
     const pending = this.inflight.get(userId)
     if (pending) return pending
 
@@ -55,6 +62,28 @@ export class BlocksCache {
 
   invalidate(userId: string): void {
     this.cache.delete(userId)
+  }
+
+  /**
+   * Vacia toda la cache. Usado por el subscriber al reconectar tras una
+   * caida del pub/sub: no sabemos que eventos se perdieron, reconstruimos
+   * on-demand desde la fuente persistente (Laravel).
+   */
+  clear(): void {
+    this.cache.clear()
+  }
+
+  /**
+   * Activa el modo bypass: toda lectura ignora la cache y va al API. El
+   * single-flight sigue activo para no amplificar carga. Usado mientras el
+   * pub/sub esta en estado degraded o resyncing.
+   */
+  setBypass(value: boolean): void {
+    this.bypass = value
+  }
+
+  isBypassing(): boolean {
+    return this.bypass
   }
 
   private async load(userId: string, nowMs: number): Promise<ReadonlySet<string>> {
