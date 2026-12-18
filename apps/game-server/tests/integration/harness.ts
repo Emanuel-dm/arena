@@ -13,10 +13,39 @@ import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { SignJWT, importPKCS8 } from 'jose'
-import { Server as ColyseusServer } from 'colyseus'
+import { Server as ColyseusServer, Protocol } from 'colyseus'
 import { WebSocketTransport } from '@colyseus/ws-transport'
 import { Client as ColyseusClient, type Room as ClientRoom } from 'colyseus.js'
 import Redis from 'ioredis'
+import {
+  PROTOCOL_JOIN_ROOM,
+  PROTOCOL_ROOM_DATA,
+  PROTOCOL_ROOM_STATE,
+  PROTOCOL_ROOM_STATE_PATCH,
+} from '../../src/rooms/reauthGate'
+
+// SW-05.3: contrast reauthGate wire constants against the live Colyseus
+// Protocol enum. If @colyseus/core ever renumbers these, the gate would
+// stop filtering state bytes silently — fail the harness loudly instead.
+function assertProtocolCompat(): void {
+  const mismatches: string[] = []
+  if (Protocol.JOIN_ROOM !== PROTOCOL_JOIN_ROOM)
+    mismatches.push(`JOIN_ROOM: colyseus=${Protocol.JOIN_ROOM} gate=${PROTOCOL_JOIN_ROOM}`)
+  if (Protocol.ROOM_DATA !== PROTOCOL_ROOM_DATA)
+    mismatches.push(`ROOM_DATA: colyseus=${Protocol.ROOM_DATA} gate=${PROTOCOL_ROOM_DATA}`)
+  if (Protocol.ROOM_STATE !== PROTOCOL_ROOM_STATE)
+    mismatches.push(`ROOM_STATE: colyseus=${Protocol.ROOM_STATE} gate=${PROTOCOL_ROOM_STATE}`)
+  if (Protocol.ROOM_STATE_PATCH !== PROTOCOL_ROOM_STATE_PATCH)
+    mismatches.push(
+      `ROOM_STATE_PATCH: colyseus=${Protocol.ROOM_STATE_PATCH} gate=${PROTOCOL_ROOM_STATE_PATCH}`,
+    )
+  if (mismatches.length > 0) {
+    console.error('[harness] Protocol constant mismatch between reauthGate and Colyseus:')
+    for (const m of mismatches) console.error('  - ' + m)
+    process.exit(2)
+  }
+}
+assertProtocolCompat()
 
 interface SchemaPlayer {
   userId: string

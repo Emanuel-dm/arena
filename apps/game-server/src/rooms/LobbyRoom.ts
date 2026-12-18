@@ -389,15 +389,34 @@ export class RoomRoom extends Room<LobbyState> {
     }
 
     // CRÍTICO: marcar pendingReauth e instalar el gate de salida ANTES
-    // del primer `await`. Esto es seguro porque todas las continuaciones
-    // posteriores a .resolve(client) del Deferred son microtasks; nuestra
-    // continuación (esta función) corre antes de que Colyseus retome
-    // `_onJoin` para enviar JOIN_ROOM y, más tarde, de que llegue cualquier
-    // tick de setPatchRate. El gate filtra en `client.raw` los paquetes
-    // Protocol.ROOM_STATE (14) y Protocol.ROOM_STATE_PATCH (15); deja pasar
-    // JOIN_ROOM, ROOM_DATA (para `unauthorized_now`) y ERROR.
+    // del primer `await`. Todas las continuaciones posteriores a
+    // .resolve(client) del Deferred son microtasks; esta corre antes de
+    // que Colyseus retome `_onJoin` (JOIN_ROOM bytes) y de cualquier tick
+    // de setPatchRate. El gate filtra Protocol.ROOM_STATE (14) y
+    // ROOM_STATE_PATCH (15); deja pasar JOIN_ROOM, ROOM_DATA (para
+    // `unauthorized_now`) y ERROR.
     this.pendingReauth.add(sessionId)
-    const uninstallGate = installReauthGate(reconnectedClient)
+    let uninstallGate: (() => void) | null = null
+    try {
+      uninstallGate = installReauthGate(reconnectedClient)
+    } catch {
+      // Defensa en profundidad: si por algún motivo no podemos instalar el
+      // gate (p.ej. client.raw no es escribible), denegamos inmediatamente
+      // para no permitir exposición de patches.
+      this.pendingReauth.delete(sessionId)
+      try {
+        reconnectedClient.send('unauthorized_now', { reason: 'transport_error' })
+      } catch {
+        // socket pudo cerrarse mientras tanto
+      }
+      try {
+        reconnectedClient.leave(4401, 'unauthorized_now')
+      } catch {
+        // idem
+      }
+      await cleanup()
+      return
+    }
 
     let result
     try {
@@ -438,6 +457,7 @@ export class RoomRoom extends Room<LobbyState> {
       // defensa: si falla, el próximo patch delta eventualmente alineará.
     }
   }
+
 
   private async handleChat(client: Client, message: ChatSendMessage): Promise<void> {
     if (!this.chat) return
