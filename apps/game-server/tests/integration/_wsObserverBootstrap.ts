@@ -76,4 +76,28 @@ function Observed(this: unknown, ...args: unknown[]): unknown {
 ;(Observed as unknown as { prototype: unknown }).prototype = (
   Original as unknown as { prototype: unknown }
 ).prototype
+
+// Replicar propiedades estáticas de la clase WebSocket. colyseus.js lee
+// `WebSocket.OPEN` sobre la referencia capturada (dist línea 5258); sin esto,
+// `Observed.OPEN` sería undefined y las comprobaciones `isOpen` del cliente
+// fallarían. Se copian las cuatro constantes del protocolo WebSocket y
+// cualquier otra propiedad enumerable que la implementación exponga.
+for (const key of Object.getOwnPropertyNames(Original)) {
+  if (key === 'length' || key === 'name' || key === 'prototype') continue
+  const desc = Object.getOwnPropertyDescriptor(Original, key)
+  if (desc) Object.defineProperty(Observed, key, desc)
+}
+// Fallback defensivo por si el runtime no expone las constantes como own
+// properties (algunas impls las declaran sólo en el prototype del instance).
+for (const [name, value] of [
+  ['CONNECTING', 0],
+  ['OPEN', 1],
+  ['CLOSING', 2],
+  ['CLOSED', 3],
+] as const) {
+  if ((Observed as unknown as Record<string, unknown>)[name] === undefined) {
+    Object.defineProperty(Observed, name, { value, writable: false, enumerable: true })
+  }
+}
+
 g.WebSocket = Observed as unknown as WsCtor
