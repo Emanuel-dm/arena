@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Feature\Chat;
 
 use App\Domain\Chat\Services\HmacVerifier;
+use App\Domain\Identity\Enums\UserStatus;
 use App\Domain\Identity\Support\Uuid7;
 use App\Domain\Social\Enums\RoomVisibility;
 use App\Domain\Social\Models\Block;
@@ -29,18 +30,23 @@ final class ChatCatchupEndpointTest extends TestCase
     use RefreshDatabase;
     use SocialTestHelpers;
 
+    private const KID = 'sw053-cc';
+
     private string $secret;
+
+    /** @var list<string> */
+    private array $usedNonces = [];
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->secret = bin2hex(random_bytes(32));
-        $path = storage_path('framework/testing-hmac-catchup.key');
+        $path = storage_path('framework/testing-hmac-sw053-cc.key');
         file_put_contents($path, $this->secret);
         chmod($path, 0600);
         config([
-            'arena.hmac.active_kid' => 'k1',
-            'arena.hmac.keys' => ['k1' => $path],
+            'arena.hmac.active_kid' => self::KID,
+            'arena.hmac.keys' => [self::KID => $path],
         ]);
         $this->app->forgetInstance(HmacVerifier::class);
     }
@@ -48,9 +54,10 @@ final class ChatCatchupEndpointTest extends TestCase
     protected function tearDown(): void
     {
         $redis = Redis::connection('arena');
-        foreach ($redis->keys('hmac:nonce:*') as $k) {
-            $redis->del($k);
+        foreach ($this->usedNonces as $nonce) {
+            $redis->del(HmacVerifier::nonceKey(self::KID, $nonce));
         }
+        $this->usedNonces = [];
         parent::tearDown();
     }
 
@@ -58,6 +65,7 @@ final class ChatCatchupEndpointTest extends TestCase
     {
         $ts = (string) ($tsOverride ?? Carbon::now('UTC')->timestamp);
         $nonce ??= bin2hex(random_bytes(16));
+        $this->usedNonces[] = $nonce;
         // Symfony normaliza getQueryString() (sort alfabético por key). Replicamos.
         [$p, $q] = array_pad(explode('?', $pathWithQuery, 2), 2, '');
         $normalizedQs = Request::normalizeQueryString($q);
@@ -66,7 +74,7 @@ final class ChatCatchupEndpointTest extends TestCase
         $sig = hash_hmac('sha256', $canonical, $this->secret);
 
         return [
-            'X-Arena-Kid' => 'k1',
+            'X-Arena-Kid' => self::KID,
             'X-Arena-Timestamp' => $ts,
             'X-Arena-Nonce' => $nonce,
             'X-Arena-Signature' => $sig,
@@ -330,5 +338,225 @@ final class ChatCatchupEndpointTest extends TestCase
         $res = $this->get($path, $this->sign($path))->assertStatus(200);
         $bodies = array_column($res->json('messages'), 'body');
         $this->assertSame(['m3', 'm4'], $bodies);
+    }
+
+    /* ─────────── Identity state: fail-closed ─────────── */
+
+    private function catchupLobbyPath(string $userId): string
+    {
+        $query = http_build_query([
+            'scope' => 'lobby',
+            'user_id' => $userId,
+            'since_created_at' => '2026-01-01T00:00:00+00:00',
+            'since_id' => '00000000-0000-0000-0000-000000000000',
+        ]);
+
+        return "/internal/chat/catchup?{$query}";
+    }
+
+    public function test_nonexistent_user_returns_empty(): void
+    {
+        $alice = $this->makeUser('alice');
+        $this->insertMsg(['scope' => 'lobby', 'sender_id' => $alice->id, 'body' => 'hi']);
+
+        $path = $this->catchupLobbyPath(Uuid7::toString());
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+        $this->assertSame([], $res->json('messages'));
+    }
+
+    public function test_banned_user_returns_empty(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob', ['status' => UserStatus::Banned]);
+        $this->insertMsg(['scope' => 'lobby', 'sender_id' => $alice->id, 'body' => 'hi']);
+
+        $path = $this->catchupLobbyPath($bob->id);
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+        $this->assertSame([], $res->json('messages'));
+    }
+
+    public function test_suspended_user_returns_empty(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob', ['status' => UserStatus::Suspended]);
+        $this->insertMsg(['scope' => 'lobby', 'sender_id' => $alice->id, 'body' => 'hi']);
+
+        $path = $this->catchupLobbyPath($bob->id);
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+        $this->assertSame([], $res->json('messages'));
+    }
+
+    public function test_soft_deleted_user_returns_empty(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $bob->delete();
+        $this->insertMsg(['scope' => 'lobby', 'sender_id' => $alice->id, 'body' => 'hi']);
+
+        $path = $this->catchupLobbyPath($bob->id);
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+        $this->assertSame([], $res->json('messages'));
+    }
+
+    /* ─────────── Bloqueos filtrados en SQL antes de LIMIT ─────────── */
+
+    public function test_blocks_filter_in_sql_before_limit_lobby(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        Block::create(['blocker_id' => $alice->id, 'blocked_id' => $bob->id]);
+
+        // 60 mensajes ALTERNANDO autores. Sin filtro: 60 (más que 50).
+        // Con filtro SQL: debe quedar solo lo de alice (30), que cabe en LIMIT 50.
+        $start = CarbonImmutable::parse('2026-12-18 10:00:00', 'UTC');
+        for ($i = 0; $i < 60; $i++) {
+            $ts = $start->addMilliseconds($i);
+            $sender = $i % 2 === 0 ? $alice->id : $bob->id;
+            $this->insertMsg([
+                'scope' => 'lobby',
+                'sender_id' => $sender,
+                'body' => ($sender === $alice->id ? 'a' : 'b').sprintf('%02d', $i),
+                'sent_at' => $ts->toDateTimeString('microsecond'),
+                'created_at' => $ts->toDateTimeString('microsecond'),
+            ]);
+        }
+
+        $path = $this->catchupLobbyPath($alice->id);
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+
+        $bodies = array_column($res->json('messages'), 'body');
+        $this->assertCount(30, $bodies);
+        foreach ($bodies as $b) {
+            $this->assertStringStartsWith('a', $b, 'Ningún mensaje de bob debe aparecer');
+        }
+        $this->assertFalse($res->json('has_more'), 'Sólo 30 visibles, no debe haber más');
+    }
+
+    public function test_has_more_counts_only_visible_messages(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        Block::create(['blocker_id' => $alice->id, 'blocked_id' => $bob->id]);
+
+        // 51 alice + 60 bob intercalados. Visibles = 51 → has_more=true, devolver 50.
+        $start = CarbonImmutable::parse('2026-12-18 10:00:00', 'UTC');
+        // Primero 60 de bob (bloqueados)
+        for ($i = 0; $i < 60; $i++) {
+            $ts = $start->addMilliseconds($i);
+            $this->insertMsg([
+                'scope' => 'lobby',
+                'sender_id' => $bob->id,
+                'body' => 'b'.sprintf('%02d', $i),
+                'sent_at' => $ts->toDateTimeString('microsecond'),
+                'created_at' => $ts->toDateTimeString('microsecond'),
+            ]);
+        }
+        // Luego 51 de alice (visibles)
+        for ($i = 0; $i < 51; $i++) {
+            $ts = $start->addSeconds(1)->addMilliseconds($i);
+            $this->insertMsg([
+                'scope' => 'lobby',
+                'sender_id' => $alice->id,
+                'body' => 'a'.sprintf('%02d', $i),
+                'sent_at' => $ts->toDateTimeString('microsecond'),
+                'created_at' => $ts->toDateTimeString('microsecond'),
+            ]);
+        }
+
+        $path = $this->catchupLobbyPath($alice->id);
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+
+        $this->assertCount(50, $res->json('messages'));
+        $this->assertTrue($res->json('has_more'));
+        foreach ($res->json('messages') as $m) {
+            $this->assertStringStartsWith('a', $m['body'], 'Ningún bob');
+        }
+    }
+
+    public function test_second_page_resumes_without_duplicates_or_gaps(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        Block::create(['blocker_id' => $alice->id, 'blocked_id' => $bob->id]);
+
+        // 50 bob + 60 alice (todos despues de los bob). Alice visibles = 60.
+        $start = CarbonImmutable::parse('2026-12-18 10:00:00', 'UTC');
+        for ($i = 0; $i < 50; $i++) {
+            $ts = $start->addMilliseconds($i);
+            $this->insertMsg([
+                'scope' => 'lobby',
+                'sender_id' => $bob->id,
+                'body' => 'b'.sprintf('%02d', $i),
+                'sent_at' => $ts->toDateTimeString('microsecond'),
+                'created_at' => $ts->toDateTimeString('microsecond'),
+            ]);
+        }
+        for ($i = 0; $i < 60; $i++) {
+            $ts = $start->addSeconds(10)->addMilliseconds($i);
+            $this->insertMsg([
+                'scope' => 'lobby',
+                'sender_id' => $alice->id,
+                'body' => 'a'.sprintf('%02d', $i),
+                'sent_at' => $ts->toDateTimeString('microsecond'),
+                'created_at' => $ts->toDateTimeString('microsecond'),
+            ]);
+        }
+
+        $path = $this->catchupLobbyPath($alice->id);
+        $res1 = $this->get($path, $this->sign($path))->assertStatus(200);
+        $this->assertCount(50, $res1->json('messages'));
+        $this->assertTrue($res1->json('has_more'));
+        $cursor = $res1->json('next_cursor');
+        $this->assertNotNull($cursor);
+        $bodies1 = array_column($res1->json('messages'), 'body');
+
+        $query2 = http_build_query([
+            'scope' => 'lobby',
+            'user_id' => $alice->id,
+            'since_created_at' => $cursor['created_at'],
+            'since_id' => $cursor['id'],
+        ]);
+        $path2 = "/internal/chat/catchup?{$query2}";
+        $res2 = $this->get($path2, $this->sign($path2))->assertStatus(200);
+        $bodies2 = array_column($res2->json('messages'), 'body');
+
+        $this->assertCount(10, $bodies2, 'Pagina 2 debe tener los 10 restantes');
+        $this->assertFalse($res2->json('has_more'));
+
+        // No duplicados entre páginas.
+        $this->assertSame([], array_intersect($bodies1, $bodies2));
+        // No gaps: la unión en orden debe ser a00..a59.
+        $joined = array_merge($bodies1, $bodies2);
+        $expected = array_map(fn ($i) => 'a'.sprintf('%02d', $i), range(0, 59));
+        $this->assertSame($expected, $joined);
+    }
+
+    public function test_room_scope_filters_blocked_senders_in_sql(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $room = Room::create([
+            'owner_id' => $alice->id,
+            'name' => 'r',
+            'slug' => 'room-blk',
+            'visibility' => RoomVisibility::Public->value,
+            'capacity' => 20,
+        ]);
+        Block::create(['blocker_id' => $alice->id, 'blocked_id' => $bob->id]);
+
+        $this->insertMsg(['scope' => 'room', 'room_id' => $room->id, 'sender_id' => $alice->id, 'body' => 'from-a']);
+        $this->insertMsg(['scope' => 'room', 'room_id' => $room->id, 'sender_id' => $bob->id, 'body' => 'from-b']);
+
+        $query = http_build_query([
+            'scope' => 'room',
+            'user_id' => $alice->id,
+            'room_id' => $room->id,
+            'since_created_at' => '2026-01-01T00:00:00+00:00',
+            'since_id' => '00000000-0000-0000-0000-000000000000',
+        ]);
+        $path = "/internal/chat/catchup?{$query}";
+        $res = $this->get($path, $this->sign($path))->assertStatus(200);
+        $bodies = array_column($res->json('messages'), 'body');
+        $this->assertSame(['from-a'], $bodies);
     }
 }

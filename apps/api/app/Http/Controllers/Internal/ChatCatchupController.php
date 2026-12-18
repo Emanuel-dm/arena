@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Internal;
 
 use App\Domain\Chat\Services\HmacVerifier;
+use App\Domain\Identity\Enums\UserStatus;
+use App\Domain\Identity\Models\User;
 use App\Domain\Social\Enums\RoomVisibility;
 use App\Domain\Social\Models\Block;
 use App\Domain\Social\Models\Room;
@@ -12,6 +14,7 @@ use App\Domain\Social\Models\RoomMembership;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Internal\Concerns\VerifiesHmac;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -23,7 +26,7 @@ use Throwable;
  *
  * SW-05.3 §A: Node solicita el historial faltante tras reconectar.
  * Cursor compuesto (created_at, id). Devuelve hasta 50 mensajes +
- * has_more/next_cursor (query interna con LIMIT 51 para decidir has_more).
+ * has_more/next_cursor (LIMIT 51 interno).
  *
  * Query params:
  *   scope=lobby|room|direct
@@ -34,10 +37,15 @@ use Throwable;
  *   peer_id=UUID         (solo scope=direct)
  *
  * Reglas de autorización:
- *   - scope=lobby: user debe existir; se filtra autor bloqueado/bloqueador.
- *   - scope=room:  user debe ser miembro si la sala no es public.
- *   - scope=direct: user_id debe ser sender o recipient (pares normalizados
- *     por LEAST/GREATEST en el índice). Se verifica bloqueo mutuo.
+ *   - Identity Core manda: usuario inexistente/soft-deleted/suspended/banned
+ *     ⇒ respuesta vacía (fail-closed). Fuente única de verdad: users.status
+ *     + users.deleted_at. No duplicamos estado.
+ *   - lobby: filtrado de bloqueados ejecutado en SQL (NOT EXISTS) ANTES de
+ *     LIMIT 51, para que has_more y next_cursor reflejen SOLO mensajes
+ *     visibles para el usuario.
+ *   - room: requiere membership si no es public; mensajes de autores con
+ *     bloqueo mutuo filtrados también en SQL.
+ *   - direct: early-return vacío si existe bloqueo entre el par.
  *
  * Respuesta 200:
  *   {
@@ -84,9 +92,14 @@ final class ChatCatchupController extends Controller
             return response()->json(['message' => 'invalid_since_created_at'], Response::HTTP_BAD_REQUEST);
         }
 
+        // 1) Estado de la identidad: fail-closed para inexistente/borrado/suspendido/baneado.
+        if (! $this->userCanReceiveChat($userId)) {
+            return self::empty();
+        }
+
+        // 2) Base query con cursor + filtrado SQL de bloqueos (lobby/room).
         $base = DB::table('chat_messages')
             ->where('scope', $scope)
-            // row-value comparison para cursor compuesto: elige el índice parcial.
             ->whereRaw('(created_at, id) > (?, ?::uuid)', [
                 $sinceTs->toDateTimeString('microsecond'),
                 $sinceId,
@@ -101,52 +114,43 @@ final class ChatCatchupController extends Controller
                 return response()->json(['message' => 'invalid_room_id'], Response::HTTP_BAD_REQUEST);
             }
             if (! $this->userCanAccessRoom($userId, $roomId)) {
-                // Fail-closed: devolvemos vacío, no 403, para no diferenciar
-                // de "no hay mensajes nuevos" ante un atacante.
-                return response()->json(['messages' => [], 'has_more' => false, 'next_cursor' => null]);
+                return self::empty();
             }
             $base->where('room_id', $roomId);
+            // Filtrar en SQL autores con bloqueo mutuo (defensa en profundidad para rooms).
+            self::applyBlockFilter($base, $userId);
         } elseif ($scope === 'direct') {
             $peerId = (string) $request->query('peer_id', '');
             if (! self::isUuid($peerId) || $peerId === $userId) {
                 return response()->json(['message' => 'invalid_peer_id'], Response::HTTP_BAD_REQUEST);
             }
-            $base->whereRaw('LEAST(sender_id, recipient_id) = ?::uuid AND GREATEST(sender_id, recipient_id) = ?::uuid', [
-                min($userId, $peerId),
-                max($userId, $peerId),
-            ]);
-            // Bloqueo mutuo: si existe cualquier bloqueo entre ambos, no entregamos DM.
             if ($this->blockExistsBetween($userId, $peerId)) {
-                return response()->json(['messages' => [], 'has_more' => false, 'next_cursor' => null]);
+                return self::empty();
             }
+            $base->whereRaw(
+                'LEAST(sender_id, recipient_id) = ?::uuid AND GREATEST(sender_id, recipient_id) = ?::uuid',
+                [min($userId, $peerId), max($userId, $peerId)]
+            );
+        } else {
+            // lobby
+            self::applyBlockFilter($base, $userId);
         }
 
         $rows = $base->get();
 
-        // Lobby: filtrar autores bloqueados en ambos sentidos.
-        if ($scope === 'lobby') {
-            $blockedSet = $this->blockedPeersOf($userId);
-            if ($blockedSet !== []) {
-                $rows = $rows->reject(fn ($r) => $r->sender_id !== null && in_array($r->sender_id, $blockedSet, true))
-                    ->values();
-            }
-        }
-
         $hasMore = $rows->count() > self::LIMIT;
         $slice = $hasMore ? $rows->slice(0, self::LIMIT) : $rows;
 
-        $messages = $slice->map(function ($r) {
-            return [
-                'id' => $r->id,
-                'scope' => $r->scope,
-                'room_id' => $r->room_id,
-                'sender_id' => $r->sender_id,
-                'recipient_id' => $r->recipient_id,
-                'body' => $r->body,
-                'sent_at' => CarbonImmutable::parse($r->sent_at)->utc()->toIso8601String(),
-                'created_at' => CarbonImmutable::parse($r->created_at)->utc()->toIso8601String(),
-            ];
-        })->values();
+        $messages = $slice->map(fn ($r) => [
+            'id' => $r->id,
+            'scope' => $r->scope,
+            'room_id' => $r->room_id,
+            'sender_id' => $r->sender_id,
+            'recipient_id' => $r->recipient_id,
+            'body' => $r->body,
+            'sent_at' => CarbonImmutable::parse($r->sent_at)->utc()->toIso8601String(),
+            'created_at' => CarbonImmutable::parse($r->created_at)->utc()->toIso8601String(),
+        ])->values();
 
         $nextCursor = null;
         if ($hasMore) {
@@ -162,6 +166,32 @@ final class ChatCatchupController extends Controller
             'has_more' => $hasMore,
             'next_cursor' => $nextCursor,
         ]);
+    }
+
+    /**
+     * Filtra en SQL (antes de LIMIT) mensajes cuyo sender_id tiene bloqueo con
+     * el usuario en cualquier dirección. Aplica a lobby/room; DM se resuelve
+     * antes con early-return.
+     */
+    private static function applyBlockFilter(Builder $q, string $userId): void
+    {
+        $q->whereRaw(
+            'NOT EXISTS (SELECT 1 FROM blocks b
+                         WHERE (b.blocker_id = chat_messages.sender_id AND b.blocked_id = ?::uuid)
+                            OR (b.blocker_id = ?::uuid AND b.blocked_id = chat_messages.sender_id))',
+            [$userId, $userId]
+        );
+    }
+
+    private function userCanReceiveChat(string $userId): bool
+    {
+        /** @var User|null $u */
+        $u = User::withTrashed()->where('id', $userId)->first();
+        if ($u === null || $u->deleted_at !== null) {
+            return false;
+        }
+
+        return $u->status === UserStatus::Active;
     }
 
     private function userCanAccessRoom(string $userId, string $roomId): bool
@@ -193,18 +223,9 @@ final class ChatCatchupController extends Controller
             ->exists();
     }
 
-    /** @return list<string> */
-    private function blockedPeersOf(string $userId): array
+    private static function empty(): JsonResponse
     {
-        return Block::query()
-            ->where('blocker_id', $userId)
-            ->orWhere('blocked_id', $userId)
-            ->get(['blocker_id', 'blocked_id'])
-            ->flatMap(fn (Block $b) => [$b->blocker_id, $b->blocked_id])
-            ->unique()
-            ->reject(fn (string $id) => $id === $userId)
-            ->values()
-            ->all();
+        return response()->json(['messages' => [], 'has_more' => false, 'next_cursor' => null]);
     }
 
     private static function isUuid(string $v): bool

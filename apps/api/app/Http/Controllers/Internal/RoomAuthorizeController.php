@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Internal;
 
 use App\Domain\Chat\Services\HmacVerifier;
+use App\Domain\Identity\Enums\UserStatus;
+use App\Domain\Identity\Models\User;
 use App\Domain\Social\Enums\RoomVisibility;
 use App\Domain\Social\Models\Room;
 use App\Domain\Social\Models\RoomMembership;
@@ -28,11 +30,16 @@ use Throwable;
  *   Cualquier otro error en transporte → Node lo trata como denegación (fail-closed).
  *
  * Reglas:
+ *   - Identity estado primero: usuario inexistente/soft-deleted → not_a_member;
+ *     status=suspended → suspended; status=banned → banned.
+ *   - Public NO omite estas validaciones.
  *   - room_slug y room_id deben coincidir con la misma sala.
  *   - Sala soft-deleted → room_closed.
  *   - Private/Unlisted → requiere membership activa.
- *   - Public → ok.
- *   - banned/suspended: columnas aún no existen (SW-05.6); reservados en el enum.
+ *   - Public (sólo si identity OK) → ok.
+ *
+ * Fuente única de verdad: Identity Core (`users.status` enum +
+ * `users.deleted_at`). No duplicamos estado.
  */
 final class RoomAuthorizeController extends Controller
 {
@@ -71,11 +78,23 @@ final class RoomAuthorizeController extends Controller
             return response()->json(['message' => 'invalid_room_id'], Response::HTTP_BAD_REQUEST);
         }
 
-        // Buscamos SIN SoftDelete global primero para detectar room_closed.
+        // 1) Estado de la identidad PRIMERO (aplica también a salas públicas).
+        /** @var User|null $user */
+        $user = User::withTrashed()->where('id', $userId)->first();
+        if ($user === null || $user->deleted_at !== null) {
+            return response()->json(['authorized' => false, 'reason' => 'not_a_member']);
+        }
+        if ($user->status === UserStatus::Banned) {
+            return response()->json(['authorized' => false, 'reason' => 'banned']);
+        }
+        if ($user->status === UserStatus::Suspended) {
+            return response()->json(['authorized' => false, 'reason' => 'suspended']);
+        }
+
+        // 2) Sala: existencia + visibilidad + soft-delete.
         /** @var Room|null $room */
         $room = Room::withTrashed()->where('id', $roomId)->first();
         if ($room === null || $room->slug !== $roomSlug) {
-            // Pareja slug/id no coincide: tratado como no-miembro (no filtramos existencia).
             return response()->json(['authorized' => false, 'reason' => 'not_a_member']);
         }
 
@@ -83,7 +102,6 @@ final class RoomAuthorizeController extends Controller
             return response()->json(['authorized' => false, 'reason' => 'room_closed']);
         }
 
-        // Public: siempre ok (sin flags banned/suspended aún).
         if ($room->visibility === RoomVisibility::Public) {
             return response()->json(['authorized' => true, 'reason' => 'ok']);
         }
