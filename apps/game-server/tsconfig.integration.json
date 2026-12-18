@@ -8,6 +8,6 @@
     "noUnusedParameters": false,
     "types": ["node"]
   },
-  "include": ["tests/integration/harness.ts", "src/**/*.ts"],
+  "include": ["tests/integration/harness.ts", "tests/integration/reauth-flow-harness.ts", "src/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }
