@@ -1,6 +1,7 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { ChatBatchMessage, ChatBatchPayload } from '@arena/game-protocol'
+import { HmacSigner } from '../security/HmacSigner'
 
 /**
  * Ring buffer + flush HMAC-firmado contra Laravel /internal/chat/batch.
@@ -41,6 +42,7 @@ export interface BatchSenderStats {
 export class BatchSender {
   private buffer: ChatBatchMessage[] = []
   private timer: ReturnType<typeof setInterval> | null = null
+  private readonly signer: HmacSigner
   public stats: BatchSenderStats = {
     flushes: 0,
     lastFlushAtMs: 0,
@@ -52,7 +54,9 @@ export class BatchSender {
   constructor(
     private readonly config: BatchSenderConfig,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.signer = new HmacSigner({ kid: config.kid, secretHex: config.secretHex })
+  }
 
   static fromEnv(env: Record<string, string | undefined> = process.env): BatchSender {
     const apiUrl = env.ARENA_INTERNAL_API_URL ?? 'http://127.0.0.1:8000'
@@ -145,7 +149,7 @@ export class BatchSender {
   }
 
   /**
-   * Construye los headers HMAC. Expuesto para tests.
+   * Construye los headers HMAC. Expuesto para tests (delegado a HmacSigner).
    */
   signHeaders(
     method: string,
@@ -154,15 +158,6 @@ export class BatchSender {
     nonce: string,
     body: string,
   ): Record<string, string> {
-    const bodyHash = createHash('sha256').update(body).digest('hex')
-    const canonical = `${method.toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${bodyHash}`
-    const signature = createHmac('sha256', this.config.secretHex).update(canonical).digest('hex')
-
-    return {
-      'X-Arena-Kid': this.config.kid,
-      'X-Arena-Timestamp': timestamp,
-      'X-Arena-Nonce': nonce,
-      'X-Arena-Signature': signature,
-    }
+    return { ...this.signer.signWith(method, path, timestamp, nonce, body) }
   }
 }

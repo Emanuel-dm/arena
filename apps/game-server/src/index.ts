@@ -9,6 +9,8 @@ import { BlocksCache } from './chat/BlocksCache'
 import { SocialEventsSubscriber } from './chat/SocialEventsSubscriber'
 import { redisFromEnv, redisSubscriberFromEnv } from './infrastructure/redis'
 import { LobbyRoom, RoomRoom, type LobbyRoomDeps } from './rooms/LobbyRoom'
+import { SessionAuthorizer } from './rooms/SessionAuthorizer'
+import { HmacSigner } from './security/HmacSigner'
 import { loadMapFromFile } from './world/MapLoader'
 
 const log = pino({ name: 'arena-game-server' })
@@ -68,6 +70,21 @@ if (process.env.NODE_ENV !== 'test') {
     }
   }
 
+  // SW-05.3: cliente HMAC compartido para /internal/rooms/authorize.
+  const hmacSigner = HmacSigner.fromEnv()
+  const sessionAuthorizer = new SessionAuthorizer(
+    hmacSigner,
+    {
+      apiUrl: apiBase,
+      path: '/internal/rooms/authorize',
+      timeoutMs: Number(process.env.ARENA_AUTHZ_TIMEOUT_MS ?? 2_000),
+    },
+    {
+      warn: (obj, msg) => log.warn({ module: 'session-authz', ...obj }, msg),
+      error: (obj, msg) => log.error({ module: 'session-authz', ...obj }, msg),
+    },
+  )
+
   const deps: LobbyRoomDeps = {
     verifier: jwtVerifierFromEnv(),
     redis: redisFromEnv(),
@@ -75,6 +92,7 @@ if (process.env.NODE_ENV !== 'test') {
     chatBatch: batch,
     blocksOf: (userId) => blocks.blocksOf(userId),
     resolveRoomId,
+    sessionAuthorizer,
   }
 
   gameServer.define('lobby', LobbyRoom, { deps })

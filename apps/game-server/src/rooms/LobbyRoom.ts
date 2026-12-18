@@ -17,6 +17,10 @@ import { ChatHandler, type SessionPeerView } from '../chat/ChatHandler'
 import { PresenceTracker } from '../social/presence'
 import { DestinationRateLimiter, MovementService, directionBetween } from '../world/MovementService'
 import { RoomAuthorizer } from './RoomAuthorizer'
+import type { SessionAuthorizer } from './SessionAuthorizer'
+
+// SW-05.3: ventana de reconexión. Colyseus 0.16 emite reconnection token nativo.
+export const ALLOW_RECONNECTION_SECONDS = 15
 
 export class PlayerState extends Schema {
   @type('string') public userId = ''
@@ -45,6 +49,12 @@ export interface LobbyRoomDeps {
   blocksOf?: (senderId: string) => Promise<ReadonlySet<string>>
   /** Resuelve slug -> uuid consultando /internal/social/rooms/{slug}. Para RoomRoom. */
   resolveRoomId?: (slug: string) => Promise<string | null>
+  /**
+   * SW-05.3: cliente HMAC de /internal/rooms/authorize para RoomRoom al
+   * reconectar dentro de allowReconnection(15). LobbyRoom no lo usa por
+   * ahora porque el lobby no tiene canJoin.
+   */
+  sessionAuthorizer?: SessionAuthorizer
 }
 
 /**
@@ -119,7 +129,21 @@ export class LobbyRoom extends Room<LobbyState> {
     this.limiters.set(client.sessionId, new DestinationRateLimiter())
   }
 
-  public async onLeave(client: Client): Promise<void> {
+  public async onLeave(client: Client, consented: boolean): Promise<void> {
+    // SW-05.3: allowReconnection(15) para desconexiones NO consentidas.
+    // Lobby no tiene canJoin: la identidad fue validada por el JWT (RS256)
+    // en onAuth; dentro de la ventana de 15s Colyseus 0.16 usa su token de
+    // reconexión nativo (no Redis) para restaurar la sesión. Ban/suspend
+    // detectado al próximo refresh del JWT (TTL 600s).
+    if (!consented) {
+      try {
+        await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
+        // Reconectó: conservar player state tal como está.
+        return
+      } catch {
+        // timeout o cierre explícito: continuar con el cleanup.
+      }
+    }
     this.state.players.delete(client.sessionId)
     this.limiters.delete(client.sessionId)
     this.chat?.dispose(client.sessionId)
@@ -294,7 +318,42 @@ export class RoomRoom extends Room<LobbyState> {
     this.state.players.set(client.sessionId, player)
   }
 
-  public async onLeave(client: Client): Promise<void> {
+  public async onLeave(client: Client, consented: boolean): Promise<void> {
+    // SW-05.3: allowReconnection(15). Al reconectar, re-evaluar la política
+    // de acceso contra Laravel (/internal/rooms/authorize). Fail-closed:
+    // cualquier error de transporte, timeout o denegación → cerrar sesión.
+    if (!consented) {
+      const player = this.state.players.get(client.sessionId)
+      try {
+        await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
+
+        if (player && this.deps.sessionAuthorizer && this.dbRoomId !== null) {
+          const result = await this.deps.sessionAuthorizer.authorizeRoom(
+            player.userId,
+            this.roomSlug,
+            this.dbRoomId,
+          )
+          if (!result.authorized) {
+            // Fail-closed: notificar y cerrar. No restaurar la sesión.
+            client.send('unauthorized_now', { reason: result.reason })
+            try {
+              client.leave(4401, 'unauthorized_now')
+            } catch {
+              // ya cerrado por otro camino
+            }
+            // Cleanup del state inmediato: no esperar a onLeave re-entry.
+            this.state.players.delete(client.sessionId)
+            this.chat?.dispose(client.sessionId)
+            await this.presenceTracker.sessionLeave(client.sessionId)
+            return
+          }
+        }
+        // Authorizer OK (o deps ausentes en tests legacy): conservar state.
+        return
+      } catch {
+        // timeout dentro de 15s o cierre explícito: cleanup normal abajo.
+      }
+    }
     this.state.players.delete(client.sessionId)
     this.chat?.dispose(client.sessionId)
     await this.presenceTracker.sessionLeave(client.sessionId)
