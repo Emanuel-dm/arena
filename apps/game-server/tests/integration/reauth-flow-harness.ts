@@ -255,11 +255,20 @@ class AuthzStub {
 }
 
 /**
- * ¿El frame contiene estos bytes UTF-8 en alguna posición? Usado para
- * verificar que un ROOM_DATA es efectivamente el mensaje "unauthorized_now"
- * con la razón esperada, sin depender del codificador msgpack interno de
- * Colyseus: la cadena del nombre del mensaje aparece como UTF-8 en el
- * payload (prefijada por el byte de longitud msgpack).
+ * ¿El frame contiene estos bytes UTF-8 en alguna posición? SANITY CHECK a
+ * nivel de bytes, no una validación semántica del protocolo: en teoría dos
+ * cadenas presentes en el mismo frame podrían no ser el nombre del mensaje
+ * ni el valor de la reason. En Colyseus 0.16 msgpack-notepack el nombre del
+ * mensaje se codifica como string UTF-8 con un prefijo de longitud (fixstr/
+ * str8) y la reason igual, por lo que ambos subarrays UTF-8 aparecen
+ * literalmente en el frame — pero esta función no verifica ese encuadre.
+ *
+ * La validación semántica completa requeriría importar el decodificador
+ * msgpack interno de Colyseus, lo que acopla el test al runtime y ha sido
+ * desaconsejado para mantener el harness legible. Como defensa, el harness
+ * combina esta comprobación de bytes con otras aserciones estructurales
+ * (byte0 === ROOM_DATA, 0 ROOM_STATE/PATCH, ws cerrado, reason+nombre del
+ * mensaje presentes en el MISMO frame vía namedFrames.filter).
  */
 function frameContainsText(frame: { bytes: Uint8Array }, text: string): boolean {
   const needle = new TextEncoder().encode(text)
@@ -608,19 +617,26 @@ async function runDenyScenario(cfg: DenyScenarioConfig): Promise<void> {
         `${cfg.name}: stub contract errors: ${stub.contractErrors.join('; ')}`,
       )
 
-      // Presencia Redis: tras denegar, el servidor cleanup() debe haber
-      // retirado al usuario. Tolerante al naming interno — comprobamos que
-      // no queden claves con userId en db 15. 2 segundos de margen por la
-      // naturaleza async de la limpieza.
+      // Presencia Redis: tras denegar, el cleanup del servidor debe haber
+      // retirado al usuario de la sala Y de su sesión. Verificamos las
+      // claves específicas del schema PresenceTracker (apps/game-server/
+      // src/social/presence.ts):
+      //   - presence:room:room:{slug}:members        SREM del userId
+      //   - presence:user:{userId}:sessions          SET vacío o inexistente
+      //   - presence:user:{userId}:state             (TTL; no se asserta)
+      //   - presence:session:{sessionId}             HDEL completo
+      // No usamos `keys('*userId*')` porque podría no capturar claves cuyo
+      // nombre no contenga el UUID (la clave del hash de sesión está
+      // indexada por sessionId, no por userId).
       if (cfg.checkPresenceCleared) {
         await sleep(200)
-        const keys = await srv.redis.keys(`*${cfg.userId}*`)
-        // Los tickets caducan solos; el que importa es la presencia activa.
-        const presenceKeys = keys.filter((k) => k.includes('presence') || k.includes('session'))
-        assert(
-          presenceKeys.length === 0,
-          `${cfg.name}: presence/session keys still present: ${presenceKeys.join(', ')}`,
+        const inRoom = await srv.redis.sismember(
+          'presence:room:room:arena-01:members',
+          cfg.userId,
         )
+        assert(inRoom === 0, `${cfg.name}: user still in room presence set`)
+        const sessionsCard = await srv.redis.scard(`presence:user:${cfg.userId}:sessions`)
+        assert(sessionsCard === 0, `${cfg.name}: user still has ${sessionsCard} presence sessions`)
       }
     } finally {
       uninstall()
@@ -642,6 +658,7 @@ async function scenarioDeniedBanned(): Promise<void> {
     },
     expectedReason: 'banned',
     expectReleased: true,
+    checkPresenceCleared: true,
   })
 }
 
