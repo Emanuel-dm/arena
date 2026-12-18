@@ -265,6 +265,14 @@ export class RoomRoom extends Room<LobbyState> {
   private roomSlug!: string
   private dbRoomId: string | null = null
   private chat: ChatHandler | null = null
+  /**
+   * SW-05.3: sessionIds en ventana de reauthorización post-reconexión.
+   * Mientras un sessionId esté aquí, TODOS los `onMessage` lo tratan como
+   * no autorizado y rechazan el comando. Previene que mensajes/movimientos
+   * se ejecuten entre la resolución del Deferred de allowReconnection y
+   * la respuesta de Laravel.
+   */
+  private pendingReauth = new Set<string>()
 
   public async onCreate(options: {
     deps: LobbyRoomDeps
@@ -289,6 +297,15 @@ export class RoomRoom extends Room<LobbyState> {
     }
 
     this.onMessage('chat.send', (client, message: ChatSendMessage) => {
+      // SW-05.3: bloquear durante reautorización pendiente.
+      if (this.pendingReauth.has(client.sessionId)) {
+        client.send('chat.rejected', {
+          type: 'chat.rejected',
+          reason: 'unauthorized_now',
+          nonce: message.nonce,
+        })
+        return
+      }
       void this.handleChat(client, message)
     })
   }
@@ -319,44 +336,91 @@ export class RoomRoom extends Room<LobbyState> {
   }
 
   public async onLeave(client: Client, consented: boolean): Promise<void> {
-    // SW-05.3: allowReconnection(15). Al reconectar, re-evaluar la política
-    // de acceso contra Laravel (/internal/rooms/authorize). Fail-closed:
-    // cualquier error de transporte, timeout o denegación → cerrar sesión.
-    if (!consented) {
-      const player = this.state.players.get(client.sessionId)
-      try {
-        await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
-
-        if (player && this.deps.sessionAuthorizer && this.dbRoomId !== null) {
-          const result = await this.deps.sessionAuthorizer.authorizeRoom(
-            player.userId,
-            this.roomSlug,
-            this.dbRoomId,
-          )
-          if (!result.authorized) {
-            // Fail-closed: notificar y cerrar. No restaurar la sesión.
-            client.send('unauthorized_now', { reason: result.reason })
-            try {
-              client.leave(4401, 'unauthorized_now')
-            } catch {
-              // ya cerrado por otro camino
-            }
-            // Cleanup del state inmediato: no esperar a onLeave re-entry.
-            this.state.players.delete(client.sessionId)
-            this.chat?.dispose(client.sessionId)
-            await this.presenceTracker.sessionLeave(client.sessionId)
-            return
-          }
-        }
-        // Authorizer OK (o deps ausentes en tests legacy): conservar state.
-        return
-      } catch {
-        // timeout dentro de 15s o cierre explícito: cleanup normal abajo.
-      }
+    const sessionId = client.sessionId
+    const cleanup = async (): Promise<void> => {
+      this.pendingReauth.delete(sessionId)
+      this.state.players.delete(sessionId)
+      this.chat?.dispose(sessionId)
+      await this.presenceTracker.sessionLeave(sessionId)
     }
-    this.state.players.delete(client.sessionId)
-    this.chat?.dispose(client.sessionId)
-    await this.presenceTracker.sessionLeave(client.sessionId)
+
+    // Desconexión consentida: cleanup normal, sin reconexión.
+    if (consented) {
+      await cleanup()
+      return
+    }
+
+    // SW-05.3: fail-closed completo. Cualquier imposibilidad de verificar
+    // la autorización implica denegar la reconexión.
+    //
+    // Identidad: EXCLUSIVAMENTE del JWT validado y almacenado en
+    // PlayerState.userId. Si no existe, no hay identidad confiable.
+    const player = this.state.players.get(sessionId)
+    if (!player || !player.userId) {
+      await cleanup()
+      return
+    }
+    const userId = player.userId
+
+    if (!this.deps.sessionAuthorizer) {
+      // Sin cliente de autorización, no hay forma de verificar → denegar.
+      await cleanup()
+      return
+    }
+    if (this.dbRoomId === null) {
+      // Sin room_id resuelto, el endpoint no puede evaluar policy → denegar.
+      await cleanup()
+      return
+    }
+    const sessionAuthorizer = this.deps.sessionAuthorizer
+    const roomSlug = this.roomSlug
+    const roomId = this.dbRoomId
+
+    // Esperar reconexión dentro de la ventana. Colyseus 0.16 retorna el
+    // Deferred<Client> (el NUEVO Client al reconectar) o rechaza en timeout.
+    let reconnectedClient: Client
+    try {
+      reconnectedClient = await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
+    } catch {
+      // Timeout a los 15s o cierre explícito.
+      await cleanup()
+      return
+    }
+
+    // CRÍTICO: marcar pendingReauth SÍNCRONAMENTE antes del próximo await,
+    // para que cualquier comando que llegue entre que Colyseus adjunta el
+    // listener de mensajes y la respuesta del authorizer sea rechazado.
+    this.pendingReauth.add(sessionId)
+
+    let result
+    try {
+      result = await sessionAuthorizer.authorizeRoom(userId, roomSlug, roomId)
+    } catch {
+      // Defensa en profundidad: si authorizer lanza (no debería, retorna
+      // transport_error), tratar como denegación.
+      result = { authorized: false, reason: 'transport_error' as const }
+    }
+
+    // Independientemente del resultado, limpiar el flag de reauth.
+    this.pendingReauth.delete(sessionId)
+
+    if (!result.authorized) {
+      // Notificar y cerrar en el cliente RECONECTADO (no el `client` del
+      // onLeave original, que ya está muerto).
+      try {
+        reconnectedClient.send('unauthorized_now', { reason: result.reason })
+      } catch {
+        // socket pudo cerrarse mientras tanto
+      }
+      try {
+        reconnectedClient.leave(4401, 'unauthorized_now')
+      } catch {
+        // idem
+      }
+      await cleanup()
+      return
+    }
+    // Autorizado: conservar state.
   }
 
   private async handleChat(client: Client, message: ChatSendMessage): Promise<void> {
@@ -402,6 +466,8 @@ export class RoomRoom extends Room<LobbyState> {
       sentAtMs: result.sentAtMs,
     }
     for (const sessionId of result.recipients) {
+      // SW-05.3: no entregar a sesiones pendientes de reautorización.
+      if (this.pendingReauth.has(sessionId)) continue
       const target = this.clients.find((c) => c.sessionId === sessionId)
       target?.send('chat.message', delivered)
     }
