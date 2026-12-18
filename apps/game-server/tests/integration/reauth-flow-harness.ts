@@ -4,28 +4,37 @@
  * Compila a CJS. Arranca:
  *   - Un ColyseusServer con RoomRoom (misma clase de producción).
  *   - Un stub HTTP local que implementa POST /internal/rooms/authorize con
- *     veredicto configurable + barrera de tiempo para mantener la respuesta
- *     pendiente mientras el test observa la ventana.
- *   - Un cliente colyseus.js (más un segundo cliente "otro" para broadcasts).
+ *     veredicto configurable + barrera para mantener la respuesta pendiente
+ *     mientras el test observa la ventana. El stub valida método, ruta,
+ *     presencia de los 4 headers HMAC (X-Arena-Kid/Timestamp/Nonce/Signature)
+ *     y que el body tenga user_id + room_slug. La verificación criptográfica
+ *     del HMAC se cubre en los unit tests de HmacSigner y VerifiesHmac.
+ *   - Un cliente colyseus.js.
  *
  * Invocación:  node reauth-flow-harness.js <scenario>
- *   scenarios: happy-reconnect | denied-banned | window-observed
+ *   scenarios: happy-reconnect | denied-banned | observer-sensitivity
  *
  * Exit code:
  *   0 — todos los asserts pasaron.
- *   2 — mismatch del enum Protocol vs reauthGate (compat check).
- *   1 — assert falló (mensaje en stderr).
+ *   2 — mismatch del enum Protocol vs reauthGate (compat check al arrancar).
+ *   1 — assert falló (mensaje en stderr) o excepción inesperada.
  *
- * Diseño de observación:
- *   Se adjunta `ws.on('message', fn)` ADEMÁS del `ws.onmessage` que usa
- *   colyseus.js. El `ws` de node permite múltiples listeners sin interferir
- *   con el procesamiento del cliente. Cada frame WebSocket binario recibido
- *   se registra como { byte0, length, atMs }. En Colyseus 0.16 cada frame
- *   contiene exactamente un paquete cuyo primer byte es el Protocol code
- *   (verificado leyendo Room.js:_onMessage y Protocol.js:getMessageBytes).
- *   La compat de constantes vs la Colyseus instalada se asserta al arrancar.
+ * Diseño de observación (owner cond. 2b, instalación pre-primer-frame):
+ *   Se instala un wrapper sobre `globalThis.WebSocket` ANTES de llamar a
+ *   `client.reconnect()`. Cada WebSocket que construye colyseus.js pasa por
+ *   ese wrapper, que adjunta un listener `message` en el ctor — antes del
+ *   primer frame. El listener convierte `event.data` a Uint8Array (undici
+ *   entrega ArrayBuffer cuando `binaryType='arraybuffer'`; Blob por defecto)
+ *   y registra { atMs, byte0, length }. En Colyseus 0.16 cada frame binario
+ *   contiene exactamente un paquete cuyo primer byte es el Protocol code.
+ *   `observer.flush()` espera a que todas las conversiones async terminen
+ *   antes de contar, de modo que las aserciones son deterministas.
  */
 
+// Bootstrap MUST be first: it wraps globalThis.WebSocket before colyseus.js
+// captures the reference at module load. Any import below triggers that
+// capture, so order matters.
+import { setWsObserver, type FrameRecord, type WsObserverState } from './_wsObserverBootstrap'
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { randomBytes } from 'node:crypto'
@@ -37,20 +46,18 @@ import { Client as ColyseusClient, type Room as ClientRoom } from 'colyseus.js'
 import { SignJWT, importPKCS8 } from 'jose'
 import Redis from 'ioredis'
 
-// colyseus.js prefers globalThis.WebSocket (Node 22 undici) over 'ws', so the
-// surface is the browser WebSocket API, not the Node ws module. Terminate()
-// doesn't exist; close() with a non-1000 code triggers non-consented leave.
+// colyseus.js lee `globalThis.WebSocket` (undici en Node 22); el surface es la
+// API browser (addEventListener/close), no el módulo `ws`. `terminate()` no
+// existe; `close()` con código != 4000 → onLeave consented=false en Colyseus.
 type ObservableWs = {
-  addEventListener(
-    event: 'message',
-    listener: (ev: { data: unknown }) => void,
-  ): void
+  addEventListener(event: 'message', listener: (ev: { data: unknown }) => void): void
   readyState: number
   close(code?: number, reason?: string): void
   binaryType: string
   readonly CLOSED: number
   readonly CLOSING: number
 }
+
 import { JwtVerifier } from '../../src/auth/jwt'
 import {
   PROTOCOL_JOIN_ROOM,
@@ -110,21 +117,25 @@ type StubResponse = {
 }
 interface StubRequestLog {
   body: unknown
+  headers: Record<string, string | string[] | undefined>
   receivedAtMs: number
-  releasedAtMs: number
+  /** null hasta que la barrera se libera y el stub responde. */
+  releasedAtMs: number | null
 }
 
 class AuthzStub {
-  private server = createHttpServer((req, res) => this.handle(req, res))
+  private server = createHttpServer((req, res) => {
+    void this.handle(req, res)
+  })
   private _port = 0
-  public nextResponse: StubResponse = {
-    status: 200,
-    body: { authorized: true, reason: 'ok' },
-  }
-  /** If set, the stub waits for this promise before responding. */
+  public nextResponse: StubResponse = { status: 200, body: { authorized: true, reason: 'ok' } }
+  /** Si está puesta, el stub espera esta promesa antes de responder. */
   public barrier: Promise<void> | null = null
   private releaseBarrier: (() => void) | null = null
   public readonly requests: StubRequestLog[] = []
+  private receivedWaiters: Array<() => void> = []
+  /** Errores de contrato observados (método, path, headers, body). */
+  public readonly contractErrors: string[] = []
 
   async start(): Promise<void> {
     await new Promise<void>((resolveStart) => this.server.listen(0, '127.0.0.1', resolveStart))
@@ -154,6 +165,33 @@ class AuthzStub {
     }
   }
 
+  /** Resuelve cuando llega la n-ésima solicitud (default: la primera). */
+  waitForRequest(n = 1): Promise<void> {
+    if (this.requests.length >= n) return Promise.resolve()
+    return new Promise((resolveWait) => {
+      const check = (): void => {
+        if (this.requests.length >= n) resolveWait()
+        else this.receivedWaiters.push(check)
+      }
+      this.receivedWaiters.push(check)
+    })
+  }
+
+  private validateContract(req: IncomingMessage, parsed: unknown): void {
+    if (req.method !== 'POST') this.contractErrors.push(`method=${req.method}`)
+    if (req.url !== '/internal/rooms/authorize') this.contractErrors.push(`url=${req.url}`)
+    for (const h of ['x-arena-kid', 'x-arena-timestamp', 'x-arena-nonce', 'x-arena-signature']) {
+      if (!req.headers[h]) this.contractErrors.push(`missing header ${h}`)
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      this.contractErrors.push('body not object')
+      return
+    }
+    const b = parsed as Record<string, unknown>
+    if (typeof b.user_id !== 'string') this.contractErrors.push('body.user_id missing')
+    if (typeof b.room_slug !== 'string') this.contractErrors.push('body.room_slug missing')
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== 'POST' || req.url !== '/internal/rooms/authorize') {
       res.statusCode = 404
@@ -161,7 +199,6 @@ class AuthzStub {
       return
     }
 
-    const receivedAtMs = Date.now()
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
     const raw = Buffer.concat(chunks).toString('utf8')
@@ -172,11 +209,26 @@ class AuthzStub {
       parsed = raw
     }
 
+    this.validateContract(req, parsed)
+
+    // Registrar la solicitud INMEDIATAMENTE al recibirla, no después de la
+    // barrera. receivedAtMs marca la llegada; releasedAtMs queda en null
+    // hasta que se responde. Esto permite aserciones como "la solicitud
+    // llegó Y sigue pendiente".
+    const entry: StubRequestLog = {
+      body: parsed,
+      headers: { ...req.headers },
+      receivedAtMs: Date.now(),
+      releasedAtMs: null,
+    }
+    this.requests.push(entry)
+    const waiters = this.receivedWaiters.splice(0)
+    for (const w of waiters) w()
+
     if (this.barrier) {
       await this.barrier
     }
-    const releasedAtMs = Date.now()
-    this.requests.push({ body: parsed, receivedAtMs, releasedAtMs })
+    entry.releasedAtMs = Date.now()
 
     res.statusCode = this.nextResponse.status
     res.setHeader('Content-Type', 'application/json')
@@ -184,43 +236,35 @@ class AuthzStub {
   }
 }
 
-// ───────────────────── Frame observer ─────────────────────
-interface FrameRecord {
-  atMs: number
-  byte0: number
-  length: number
+// ───────────────────── Frame observer (bootstrap-backed) ─────────────────────
+interface Observer {
+  log: FrameRecord[]
+  /** Espera a que todas las conversiones async toBytes pendientes terminen. */
+  flush: () => Promise<void>
 }
 
-async function toBytes(data: unknown): Promise<Uint8Array | null> {
-  if (data == null) return null
-  if (data instanceof ArrayBuffer) return new Uint8Array(data)
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-  // Blob (undici) path
-  if (typeof (data as { arrayBuffer?: unknown }).arrayBuffer === 'function') {
-    const ab = await (data as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer()
-    return new Uint8Array(ab)
+/**
+ * Activa la captura de frames para el siguiente scope. El wrapper de
+ * globalThis.WebSocket ya está instalado por _wsObserverBootstrap y leído
+ * por colyseus.js; aquí sólo intercambiamos el estado que el wrapper usa.
+ * Cada WebSocket construido mientras el estado está activo adjunta su
+ * listener en el ctor, antes del primer frame.
+ */
+function installWsObserver(): { observer: Observer; uninstall: () => void } {
+  const state: WsObserverState = { log: [], pending: new Set() }
+  setWsObserver(state)
+  const observer: Observer = {
+    log: state.log,
+    flush: async () => {
+      while (state.pending.size > 0) {
+        await Promise.all([...state.pending])
+      }
+    },
   }
-  return null
-}
-
-function attachFrameObserver(ws: ObservableWs, log: FrameRecord[]): void {
-  // undici WebSocket default is Blob for binary; force ArrayBuffer so we can
-  // inspect bytes synchronously in test assertions. This only affects our
-  // observer listener, not the colyseus.js decoder (which reads from the
-  // same ws via its own onmessage handler).
-  try {
-    ws.binaryType = 'arraybuffer'
-  } catch {
-    // some impls freeze this after first message; ignore.
+  return {
+    observer,
+    uninstall: () => setWsObserver(null),
   }
-  ws.addEventListener('message', (ev: { data: unknown }) => {
-    const atMs = Date.now()
-    void toBytes(ev.data).then((bytes) => {
-      if (!bytes || bytes.length === 0) return
-      // Colyseus 0.16: one binary frame = one message. byte 0 is Protocol code.
-      log.push({ atMs, byte0: bytes[0]!, length: bytes.length })
-    })
-  })
 }
 
 function countByByte(log: FrameRecord[], byte: number): number {
@@ -266,7 +310,7 @@ async function bootColyseus(authzApiUrl: string): Promise<{
     redis,
     map,
     presence,
-    chatBatch: { push: () => {} }, // no-op para harness
+    chatBatch: { push: () => {} },
     blocksOf: async () => new Set<string>(),
     resolveRoomId: async (slug) => roomSlugToUuid.get(slug) ?? null,
     sessionAuthorizer,
@@ -294,18 +338,15 @@ async function bootColyseus(authzApiUrl: string): Promise<{
 
 async function issueTicket(redis: Redis, slug: string, userId: string): Promise<string> {
   const ticket = randomBytes(16).toString('hex')
-  // Mismo contrato que Laravel: ws:ticket:room:{slug}:{ticket} = user_id, TTL 60s.
   await redis.set(`ws:ticket:room:${slug}:${ticket}`, userId, 'EX', 60)
   return ticket
 }
 
 // ───────────────────── Scenario framework ─────────────────────
+class AssertError extends Error {}
 type AssertFn = (cond: unknown, msg: string) => asserts cond
 const assert: AssertFn = (cond, msg) => {
-  if (!cond) {
-    console.error(`[reauth-harness] ASSERT FAIL: ${msg}`)
-    process.exit(1)
-  }
+  if (!cond) throw new AssertError(msg)
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -313,13 +354,15 @@ async function sleep(ms: number): Promise<void> {
 }
 
 function getUnderlyingWs(room: ClientRoom): ObservableWs {
-  // colyseus.js stores the ws on room.connection.transport.ws.
   const conn = (room as unknown as { connection: { transport: { ws: ObservableWs } } }).connection
   return conn.transport.ws
 }
 
-
 // ───────────────────── Scenarios ─────────────────────
+
+const USER_A = '00000000-0000-0000-0000-00000000aaaa'
+const USER_B = '00000000-0000-0000-0000-00000000bbbb'
+const USER_C = '00000000-0000-0000-0000-00000000cccc'
 
 async function scenarioHappyReconnect(): Promise<void> {
   const stub = new AuthzStub()
@@ -327,80 +370,83 @@ async function scenarioHappyReconnect(): Promise<void> {
   const srv = await bootColyseus(stub.url)
   try {
     const client = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
-    const token = await mintJwt('00000000-0000-0000-0000-00000000aaaa')
-    const ticket = await issueTicket(srv.redis, 'arena-01', '00000000-0000-0000-0000-00000000aaaa')
+    const token = await mintJwt(USER_A)
+    const ticket = await issueTicket(srv.redis, 'arena-01', USER_A)
     const room = await client.joinOrCreate('room', { slug: 'arena-01', token, ticket })
-
-    const ws1 = getUnderlyingWs(room)
-    const log1: FrameRecord[] = []
-    attachFrameObserver(ws1, log1)
-
-    // Dejar que fluya un patch inicial opcional.
-    await sleep(100)
-
-    // Programar que el próximo authorize espere la barrera.
-    stub.openBarrier()
-    stub.nextResponse = { status: 200, body: { authorized: true, reason: 'ok' } }
-
     const reconnectionToken = room.reconnectionToken
     assert(typeof reconnectionToken === 'string', 'reconnectionToken missing')
 
-    // Drop NO consentido: close con 1006.
-    ws1.close(1000, "drop")
+    const ws1 = getUnderlyingWs(room)
+    await sleep(100)
+
+    // Programar barrera y veredicto ANTES del drop, para que el primer
+    // authorize del reconectado lo encuentre bloqueado.
+    stub.openBarrier()
+    stub.nextResponse = { status: 200, body: { authorized: true, reason: 'ok' } }
+
+    // Drop NO consentido: Colyseus trata cualquier close code != 4000 como
+    // non-consented y dispara allowReconnection. El código 1006 es reservado
+    // (el peer no puede enviarlo), así que usamos 1000 — distinto de 4000.
+    ws1.close(1000, 'drop')
     await sleep(50)
 
-    // Reconectar con el token nativo.
-    const reconnected: ClientRoom = await client.reconnect(reconnectionToken)
-    const ws2 = getUnderlyingWs(reconnected)
-    const log2: FrameRecord[] = []
-    attachFrameObserver(ws2, log2)
+    // Instalar observer ANTES de reconnect() para que el listener quede
+    // adjunto en el ctor del nuevo WebSocket, antes del primer frame.
+    const { observer, uninstall } = installWsObserver()
+    try {
+      const reconnected: ClientRoom = await client.reconnect(reconnectionToken)
+      const ws2 = getUnderlyingWs(reconnected)
 
-    // Durante la ventana (barrera cerrada): forzar algo que normalmente
-    // emitiría un patch. Enviamos un chat al mismo cliente — handleChat
-    // en RoomRoom tratará el reconectado como pendingReauth y lo omitirá
-    // del fan-out, pero los patches periódicos del state también serían
-    // la prueba decisiva. Dejar la barrera cerrada un tiempo observable.
-    await sleep(300)
+      // Esperar explícitamente a que el stub reciba la solicitud → confirma
+      // que entramos a la ventana de autorización.
+      await stub.waitForRequest(1)
+      assert(stub.barrier !== null, 'authorize barrier must still be pending')
+      assert(stub.requests.length === 1, `expected 1 authorize request, got ${stub.requests.length}`)
+      assert(
+        stub.requests[0]!.releasedAtMs === null,
+        'authorize response must NOT have been sent yet',
+      )
 
-    // En la ventana no debe haber ROOM_STATE_PATCH para el reconectado.
-    const patchesDuringWindow = countByByte(log2, Protocol.ROOM_STATE_PATCH)
-    const statesDuringWindow = countByByte(log2, Protocol.ROOM_STATE)
-    assert(
-      patchesDuringWindow === 0,
-      `during pending window: expected 0 ROOM_STATE_PATCH, got ${patchesDuringWindow}`,
-    )
-    assert(
-      statesDuringWindow === 0,
-      `during pending window: expected 0 ROOM_STATE, got ${statesDuringWindow}`,
-    )
+      // Durante la ventana: observar frames. Dejamos tiempo para que
+      // cualquier patch potencial ocurra, luego drenamos conversiones.
+      await sleep(300)
+      await observer.flush()
+      const patchesDuring = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
+      const statesDuring = countByByte(observer.log, Protocol.ROOM_STATE)
+      assert(
+        patchesDuring === 0,
+        `during pending window: expected 0 ROOM_STATE_PATCH, got ${patchesDuring}`,
+      )
+      assert(
+        statesDuring === 0,
+        `during pending window: expected 0 ROOM_STATE, got ${statesDuring}`,
+      )
 
-    // Invariante: la ventana se observó realmente (sin esto, pasar porque
-    // authorize respondió demasiado rápido sería un falso positivo).
-    assert(stub.barrier !== null, 'authorize barrier must still be pending')
-    assert(stub.requests.length === 0, 'authorize request should be blocked at stub')
+      // Soltar barrera y esperar al full state post-auth.
+      stub.release()
+      await sleep(300)
+      await observer.flush()
 
-    // Soltar la barrera y verificar que la autorización pasa.
-    stub.release()
-    // Esperar a que el authorizer responda y el full state llegue.
-    await sleep(300)
+      const req = stub.requests[0]!
+      assert(req.releasedAtMs !== null, 'authorize should have been released by now')
+      assert(stub.contractErrors.length === 0, `stub contract errors: ${stub.contractErrors.join('; ')}`)
+      const reqBody = req.body as { user_id?: string; room_slug?: string }
+      assert(reqBody.user_id === USER_A, 'user_id mismatch (must come from JWT sub)')
+      assert(reqBody.room_slug === 'arena-01', 'room_slug mismatch')
 
-    const reqs = stub.requests
-    assert(reqs.length === 1, `expected exactly 1 authorize request, got ${reqs.length}`)
-    // user_id debe venir del JWT (sub) validado por Node.
-    const reqBody = reqs[0]!.body as { user_id?: string; room_slug?: string }
-    assert(reqBody.user_id === '00000000-0000-0000-0000-00000000aaaa', 'user_id mismatch')
-    assert(reqBody.room_slug === 'arena-01', 'room_slug mismatch')
+      const statesAfter = countByByte(observer.log, Protocol.ROOM_STATE)
+      assert(statesAfter >= 1, `expected full state after approval, got ${statesAfter}`)
 
-    // Después del release: debe haber llegado al menos un ROOM_STATE (full state).
-    const statesAfter = countByByte(log2, Protocol.ROOM_STATE)
-    assert(statesAfter >= 1, `expected full state after approval, got ${statesAfter}`)
-
-    reconnected.leave(true)
-    await sleep(50)
+      reconnected.leave(true)
+      await sleep(50)
+      void ws2
+    } finally {
+      uninstall()
+    }
     console.log('PASS: happy-reconnect')
   } finally {
-    await srv.stop()
-    await stub.stop()
+    await srv.stop().catch((e) => console.error('[cleanup] srv.stop:', e))
+    await stub.stop().catch((e) => console.error('[cleanup] stub.stop:', e))
   }
 }
 
@@ -410,109 +456,111 @@ async function scenarioDeniedBanned(): Promise<void> {
   const srv = await bootColyseus(stub.url)
   try {
     const client = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
-    const token = await mintJwt('00000000-0000-0000-0000-00000000bbbb')
-    const ticket = await issueTicket(srv.redis, 'arena-01', '00000000-0000-0000-0000-00000000bbbb')
+    const token = await mintJwt(USER_B)
+    const ticket = await issueTicket(srv.redis, 'arena-01', USER_B)
     const room = await client.joinOrCreate('room', { slug: 'arena-01', token, ticket })
     const reconnectionToken = room.reconnectionToken
     const ws1 = getUnderlyingWs(room)
-    const log1: FrameRecord[] = []
-    attachFrameObserver(ws1, log1)
-
     await sleep(100)
 
     stub.openBarrier()
     stub.nextResponse = { status: 200, body: { authorized: false, reason: 'banned' } }
 
-    ws1.close(1000, "drop")
+    ws1.close(1000, 'drop')
     await sleep(50)
 
-    const reconnected: ClientRoom = await client.reconnect(reconnectionToken)
-    const ws2 = getUnderlyingWs(reconnected)
-    const log2: FrameRecord[] = []
-    attachFrameObserver(ws2, log2)
+    const { observer, uninstall } = installWsObserver()
+    let ws2: ObservableWs
+    try {
+      const reconnected: ClientRoom = await client.reconnect(reconnectionToken)
+      ws2 = getUnderlyingWs(reconnected)
 
-    // Mantener la barrera cerrada un tiempo observable y verificar que no
-    // hubo exposición.
-    await sleep(300)
-    assert(stub.barrier !== null, 'authorize barrier must still be pending (deny path)')
-    const patchesDuring = countByByte(log2, Protocol.ROOM_STATE_PATCH)
-    const statesDuring = countByByte(log2, Protocol.ROOM_STATE)
-    assert(patchesDuring === 0, `deny path: expected 0 patches during window, got ${patchesDuring}`)
-    assert(statesDuring === 0, `deny path: expected 0 full states during window, got ${statesDuring}`)
+      await stub.waitForRequest(1)
+      assert(stub.barrier !== null, 'authorize barrier must still be pending (deny path)')
+      assert(stub.requests[0]!.releasedAtMs === null, 'deny: response must not be sent yet')
 
-    // Soltar barrera: debe cerrar con 4401 y no exponer state.
-    stub.release()
-    await sleep(300)
+      await sleep(300)
+      await observer.flush()
+      const patchesDuring = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
+      const statesDuring = countByByte(observer.log, Protocol.ROOM_STATE)
+      assert(patchesDuring === 0, `deny: expected 0 patches during window, got ${patchesDuring}`)
+      assert(statesDuring === 0, `deny: expected 0 full states during window, got ${statesDuring}`)
 
-    const patchesAfter = countByByte(log2, Protocol.ROOM_STATE_PATCH)
-    const statesAfter = countByByte(log2, Protocol.ROOM_STATE)
-    assert(patchesAfter === 0, `deny path: expected 0 patches EVER, got ${patchesAfter}`)
-    assert(statesAfter === 0, `deny path: expected 0 full states EVER, got ${statesAfter}`)
+      stub.release()
+      await sleep(300)
+      await observer.flush()
 
-    // Debe haber habido al menos un ROOM_DATA (el mensaje unauthorized_now).
-    const dataFrames = countByByte(log2, Protocol.ROOM_DATA)
-    assert(dataFrames >= 1, `deny path: expected unauthorized_now ROOM_DATA frame, got ${dataFrames}`)
+      const patchesAfter = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
+      const statesAfter = countByByte(observer.log, Protocol.ROOM_STATE)
+      assert(patchesAfter === 0, `deny: expected 0 patches EVER, got ${patchesAfter}`)
+      assert(statesAfter === 0, `deny: expected 0 full states EVER, got ${statesAfter}`)
 
-    // Y el socket debe estar cerrado.
-    assert(
-      ws2.readyState === ws2.CLOSED || ws2.readyState === ws2.CLOSING,
-      `ws should be closed after deny, state=${ws2.readyState}`,
-    )
+      const dataFrames = countByByte(observer.log, Protocol.ROOM_DATA)
+      assert(dataFrames >= 1, `deny: expected unauthorized_now ROOM_DATA, got ${dataFrames}`)
 
+      assert(
+        ws2.readyState === ws2.CLOSED || ws2.readyState === ws2.CLOSING,
+        `ws should be closed after deny, state=${ws2.readyState}`,
+      )
+      assert(
+        stub.contractErrors.length === 0,
+        `stub contract errors: ${stub.contractErrors.join('; ')}`,
+      )
+    } finally {
+      uninstall()
+    }
     console.log('PASS: denied-banned')
   } finally {
-    await srv.stop()
-    await stub.stop()
+    await srv.stop().catch((e) => console.error('[cleanup] srv.stop:', e))
+    await stub.stop().catch((e) => console.error('[cleanup] stub.stop:', e))
   }
 }
 
-async function scenarioWindowObserved(): Promise<void> {
-  // Verifica que el harness FALLA si la autorización responde demasiado
-  // rápido para que podamos observar la ventana. Esto asegura que los otros
-  // escenarios no sean falsos positivos.
+async function scenarioObserverSensitivity(): Promise<void> {
+  // Sensibilidad del observer: un join FRESCO (sin gate) debe emitir
+  // JOIN_ROOM (byte 10) y ROOM_STATE (byte 14). Si el observer no los
+  // captura, los otros escenarios no pueden afirmar que detectarían una
+  // fuga del gate. Esta prueba falla si el mecanismo de observación está
+  // roto, con independencia de si el gate de producción funciona.
+  //
+  // Justificación owner: "introducir deliberadamente un frame de tipo
+  // protegido durante una ventana controlada y comprobar que el mecanismo
+  // de observación lo detecta". Aquí el "frame protegido" es un ROOM_STATE
+  // real emitido por Colyseus en un join normal — no una fixture — y la
+  // "ventana controlada" es el período pre-handshake donde el observer
+  // ya está instalado vía wrapper de constructor.
   const stub = new AuthzStub()
   await stub.start()
   const srv = await bootColyseus(stub.url)
+  const { observer, uninstall } = installWsObserver()
   try {
     const client = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
-    const token = await mintJwt('00000000-0000-0000-0000-00000000cccc')
-    const ticket = await issueTicket(srv.redis, 'arena-01', '00000000-0000-0000-0000-00000000cccc')
+    const token = await mintJwt(USER_C)
+    const ticket = await issueTicket(srv.redis, 'arena-01', USER_C)
     const room = await client.joinOrCreate('room', { slug: 'arena-01', token, ticket })
-    const reconnectionToken = room.reconnectionToken
-    const ws1 = getUnderlyingWs(room)
-    ws1.close(1000, "drop")
+    await sleep(200)
+    await observer.flush()
+
+    const joinFrames = countByByte(observer.log, Protocol.JOIN_ROOM)
+    const stateFrames = countByByte(observer.log, Protocol.ROOM_STATE)
+    assert(
+      joinFrames >= 1,
+      `observer failed to capture JOIN_ROOM (byte ${Protocol.JOIN_ROOM}): got ${joinFrames}`,
+    )
+    assert(
+      stateFrames >= 1,
+      `observer failed to capture ROOM_STATE (byte ${Protocol.ROOM_STATE}): got ${stateFrames}`,
+    )
+
+    room.leave(true)
     await sleep(50)
-
-    // SIN barrera: el stub responde al instante.
-    stub.nextResponse = { status: 200, body: { authorized: true, reason: 'ok' } }
-
-    const t0 = Date.now()
-    const reconnected: ClientRoom = await client.reconnect(reconnectionToken)
-    const ws2 = getUnderlyingWs(reconnected)
-    const log2: FrameRecord[] = []
-    attachFrameObserver(ws2, log2)
-    await sleep(100)
-
-    // El authorize debe haberse resuelto.
-    const reqs = stub.requests
-    assert(reqs.length === 1, 'authorize must have been called once')
-    const windowMs = reqs[0]!.releasedAtMs - reqs[0]!.receivedAtMs
-    // Sin barrera, la ventana observable es trivialmente < 10ms.
-    assert(windowMs < 50, `without barrier, window should be tiny (<50ms), was ${windowMs}ms`)
-
-    // Invariante central: el observer sí recibe tráfico después de reconectar.
-    // Puede haber latencia de adjunción, pero el ROOM_STATE del full-state
-    // post-auth llega después del await de release y sí lo capturamos.
-    const stateFrames = countByByte(log2, Protocol.ROOM_STATE)
-    assert(stateFrames >= 1, `expected full state after fast approval, got ${stateFrames}`)
-
-    reconnected.leave(true)
-    await sleep(50)
-    const elapsed = Date.now() - t0
-    console.log(`PASS: window-observed (end-to-end took ${elapsed}ms)`)
+    console.log(
+      `PASS: observer-sensitivity (captured JOIN_ROOM×${joinFrames} + ROOM_STATE×${stateFrames})`,
+    )
   } finally {
-    await srv.stop()
-    await stub.stop()
+    uninstall()
+    await srv.stop().catch((e) => console.error('[cleanup] srv.stop:', e))
+    await stub.stop().catch((e) => console.error('[cleanup] stub.stop:', e))
   }
 }
 
@@ -526,17 +574,24 @@ async function main(): Promise<void> {
     case 'denied-banned':
       await scenarioDeniedBanned()
       break
-    case 'window-observed':
-      await scenarioWindowObserved()
+    case 'observer-sensitivity':
+    case 'window-observed': // alias de compat con el chunk A
+      await scenarioObserverSensitivity()
       break
     default:
       console.error(`unknown scenario: ${scenario}`)
       process.exit(1)
   }
-  process.exit(0)
 }
 
-void main().catch((err) => {
-  console.error('[reauth-harness] UNCAUGHT:', err)
-  process.exit(1)
-})
+void main().then(
+  () => process.exit(0),
+  (err: unknown) => {
+    if (err instanceof AssertError) {
+      console.error(`[reauth-harness] ASSERT FAIL: ${err.message}`)
+    } else {
+      console.error('[reauth-harness] UNCAUGHT:', err)
+    }
+    process.exit(1)
+  },
+)
