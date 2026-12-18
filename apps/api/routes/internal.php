@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use App\Http\Controllers\Internal\BlocksLookupController;
 use App\Http\Controllers\Internal\ChatBatchController;
+use App\Http\Controllers\Internal\ChatCatchupController;
+use App\Http\Controllers\Internal\RoomAuthorizeController;
 use App\Http\Controllers\Internal\RoomLookupController;
 use Illuminate\Support\Facades\Route;
 
@@ -29,3 +31,17 @@ Route::get('social/blocks/{user}', [BlocksLookupController::class, 'show'])
  */
 Route::get('social/rooms/{slug}', [RoomLookupController::class, 'show'])
     ->middleware('throttle:600,1');
+
+/*
+ | SW-05.3: autorización en reconexión. HMAC obligatorio.
+ | Re-evaluación de política de acceso a sala para Colyseus allowReconnection.
+ */
+Route::post('rooms/authorize', RoomAuthorizeController::class)
+    ->middleware('throttle:300,1');
+
+/*
+ | SW-05.3: catchup del histórico tras reconexión. HMAC obligatorio.
+ | Cursor compuesto (created_at, id). LIMIT 51 interno para has_more.
+ */
+Route::get('chat/catchup', ChatCatchupController::class)
+    ->middleware('throttle:300,1');
