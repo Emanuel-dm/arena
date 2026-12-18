@@ -16,6 +16,10 @@ export interface FrameRecord {
   atMs: number
   byte0: number
   length: number
+  /** Copia de los bytes del frame, para inspeccionar payloads (ej: nombre de
+   * mensaje ROOM_DATA o la razón embebida). Se guarda una copia porque el
+   * buffer original puede reutilizarse por el runtime tras el handler. */
+  bytes: Uint8Array
 }
 
 export interface WsObserverState {
@@ -62,7 +66,10 @@ function Observed(this: unknown, ...args: unknown[]): unknown {
       const p = toBytes(ev.data)
         .then((bytes) => {
           if (bytes && bytes.length > 0) {
-            st.log.push({ atMs, byte0: bytes[0]!, length: bytes.length })
+            // Copia defensiva: el runtime puede reusar el buffer subyacente.
+            const copy = new Uint8Array(bytes.length)
+            copy.set(bytes)
+            st.log.push({ atMs, byte0: bytes[0]!, length: bytes.length, bytes: copy })
           }
         })
         .finally(() => {

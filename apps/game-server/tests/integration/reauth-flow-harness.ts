@@ -123,13 +123,23 @@ interface StubRequestLog {
   releasedAtMs: number | null
 }
 
+type StubMode = 'respond' | 'destroy-socket'
+
 class AuthzStub {
   private server = createHttpServer((req, res) => {
     void this.handle(req, res)
   })
   private _port = 0
   public nextResponse: StubResponse = { status: 200, body: { authorized: true, reason: 'ok' } }
-  /** Si está puesta, el stub espera esta promesa antes de responder. */
+  /**
+   * Comportamiento al liberar la barrera:
+   *  - 'respond': responde con nextResponse (default).
+   *  - 'destroy-socket': destruye el socket TCP sin enviar respuesta, para
+   *    simular un error de transporte observable por el fetch de Node. El
+   *    SessionAuthorizer debe interpretarlo como transport_error (fail-closed).
+   */
+  public mode: StubMode = 'respond'
+  /** Si está puesta, el stub espera esta promesa antes de responder/cortar. */
   public barrier: Promise<void> | null = null
   private releaseBarrier: (() => void) | null = null
   public readonly requests: StubRequestLog[] = []
@@ -230,10 +240,38 @@ class AuthzStub {
     }
     entry.releasedAtMs = Date.now()
 
+    if (this.mode === 'destroy-socket') {
+      // Corta la conexión TCP sin responder. undici fetch rechaza con error
+      // de red (ECONNRESET / "socket hang up"). El SessionAuthorizer debe
+      // tratarlo como transport_error — nunca autorizar por default.
+      req.socket.destroy()
+      return
+    }
+
     res.statusCode = this.nextResponse.status
     res.setHeader('Content-Type', 'application/json')
     res.end(JSON.stringify(this.nextResponse.body))
   }
+}
+
+/**
+ * ¿El frame contiene estos bytes UTF-8 en alguna posición? Usado para
+ * verificar que un ROOM_DATA es efectivamente el mensaje "unauthorized_now"
+ * con la razón esperada, sin depender del codificador msgpack interno de
+ * Colyseus: la cadena del nombre del mensaje aparece como UTF-8 en el
+ * payload (prefijada por el byte de longitud msgpack).
+ */
+function frameContainsText(frame: { bytes: Uint8Array }, text: string): boolean {
+  const needle = new TextEncoder().encode(text)
+  const hay = frame.bytes
+  if (needle.length === 0 || needle.length > hay.length) return false
+  outer: for (let i = 0; i <= hay.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (hay[i + j] !== needle[j]) continue outer
+    }
+    return true
+  }
+  return false
 }
 
 // ───────────────────── Frame observer (bootstrap-backed) ─────────────────────
@@ -450,21 +488,46 @@ async function scenarioHappyReconnect(): Promise<void> {
   }
 }
 
-async function scenarioDeniedBanned(): Promise<void> {
+/**
+ * Runner compartido para los escenarios de denegación. Todos cumplen las
+ * mismas invariantes: barrera observada pendiente, cero ROOM_STATE/PATCH
+ * antes y después, ROOM_DATA con nombre "unauthorized_now" y la razón
+ * esperada, ws cerrado. Sólo difiere el comportamiento del stub.
+ */
+interface DenyScenarioConfig {
+  name: string
+  userId: string
+  stubBehavior:
+    | { kind: 'respond'; response: StubResponse }
+    | { kind: 'destroy-socket' }
+  expectedReason: string
+  /** Si el stub va a romper el transporte, esperamos 0 requests completadas
+   * (releasedAtMs se marca justo antes del destroy; aquí lo verificamos). */
+  expectReleased: boolean
+  /** Si no debe haber presencia del userId en Redis tras la denegación. */
+  checkPresenceCleared?: boolean
+}
+
+async function runDenyScenario(cfg: DenyScenarioConfig): Promise<void> {
   const stub = new AuthzStub()
   await stub.start()
   const srv = await bootColyseus(stub.url)
   try {
     const client = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
-    const token = await mintJwt(USER_B)
-    const ticket = await issueTicket(srv.redis, 'arena-01', USER_B)
+    const token = await mintJwt(cfg.userId)
+    const ticket = await issueTicket(srv.redis, 'arena-01', cfg.userId)
     const room = await client.joinOrCreate('room', { slug: 'arena-01', token, ticket })
     const reconnectionToken = room.reconnectionToken
     const ws1 = getUnderlyingWs(room)
     await sleep(100)
 
     stub.openBarrier()
-    stub.nextResponse = { status: 200, body: { authorized: false, reason: 'banned' } }
+    if (cfg.stubBehavior.kind === 'respond') {
+      stub.mode = 'respond'
+      stub.nextResponse = cfg.stubBehavior.response
+    } else {
+      stub.mode = 'destroy-socket'
+    }
 
     ws1.close(1000, 'drop')
     await sleep(50)
@@ -476,44 +539,153 @@ async function scenarioDeniedBanned(): Promise<void> {
       ws2 = getUnderlyingWs(reconnected)
 
       await stub.waitForRequest(1)
-      assert(stub.barrier !== null, 'authorize barrier must still be pending (deny path)')
-      assert(stub.requests[0]!.releasedAtMs === null, 'deny: response must not be sent yet')
+      assert(stub.barrier !== null, `${cfg.name}: authorize barrier must be pending`)
+      assert(
+        stub.requests[0]!.releasedAtMs === null,
+        `${cfg.name}: response must not be sent yet`,
+      )
+      // El user_id del body viene del JWT (sub) validado por Node.
+      const bodyNow = stub.requests[0]!.body as { user_id?: string; room_slug?: string }
+      assert(bodyNow.user_id === cfg.userId, `${cfg.name}: user_id must come from JWT sub`)
+      assert(bodyNow.room_slug === 'arena-01', `${cfg.name}: room_slug mismatch`)
 
+      // Ventana controlada: cero estado protegido.
       await sleep(300)
       await observer.flush()
       const patchesDuring = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
       const statesDuring = countByByte(observer.log, Protocol.ROOM_STATE)
-      assert(patchesDuring === 0, `deny: expected 0 patches during window, got ${patchesDuring}`)
-      assert(statesDuring === 0, `deny: expected 0 full states during window, got ${statesDuring}`)
+      assert(patchesDuring === 0, `${cfg.name}: ${patchesDuring} patches during window (expected 0)`)
+      assert(statesDuring === 0, `${cfg.name}: ${statesDuring} states during window (expected 0)`)
 
+      // Soltar barrera: el stub responde o rompe el transporte según modo.
       stub.release()
-      await sleep(300)
+      await sleep(400)
       await observer.flush()
 
-      const patchesAfter = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
-      const statesAfter = countByByte(observer.log, Protocol.ROOM_STATE)
-      assert(patchesAfter === 0, `deny: expected 0 patches EVER, got ${patchesAfter}`)
-      assert(statesAfter === 0, `deny: expected 0 full states EVER, got ${statesAfter}`)
+      // Invariante global: cero estado protegido en TODO el escenario.
+      const patchesEver = countByByte(observer.log, Protocol.ROOM_STATE_PATCH)
+      const statesEver = countByByte(observer.log, Protocol.ROOM_STATE)
+      assert(patchesEver === 0, `${cfg.name}: ${patchesEver} patches EVER (expected 0)`)
+      assert(statesEver === 0, `${cfg.name}: ${statesEver} states EVER (expected 0)`)
 
-      const dataFrames = countByByte(observer.log, Protocol.ROOM_DATA)
-      assert(dataFrames >= 1, `deny: expected unauthorized_now ROOM_DATA, got ${dataFrames}`)
+      // ROOM_DATA debe ser "unauthorized_now" con la razón esperada.
+      const dataFrames = observer.log.filter((f) => f.byte0 === Protocol.ROOM_DATA)
+      assert(
+        dataFrames.length >= 1,
+        `${cfg.name}: expected at least 1 ROOM_DATA, got ${dataFrames.length}`,
+      )
+      const namedFrames = dataFrames.filter((f) => frameContainsText(f, 'unauthorized_now'))
+      assert(
+        namedFrames.length >= 1,
+        `${cfg.name}: no ROOM_DATA contained "unauthorized_now" (got ${dataFrames.length} ROOM_DATA frames)`,
+      )
+      const reasonedFrames = namedFrames.filter((f) => frameContainsText(f, cfg.expectedReason))
+      assert(
+        reasonedFrames.length >= 1,
+        `${cfg.name}: no "unauthorized_now" frame carried reason "${cfg.expectedReason}"`,
+      )
 
+      // Socket cerrado tras la denegación.
       assert(
         ws2.readyState === ws2.CLOSED || ws2.readyState === ws2.CLOSING,
-        `ws should be closed after deny, state=${ws2.readyState}`,
+        `${cfg.name}: ws should be closed after deny, state=${ws2.readyState}`,
       )
+
+      // Para las denegaciones de HTTP exitoso debe quedar registrado el release;
+      // para destroy-socket el release ocurre justo antes del destroy, por lo
+      // que releasedAtMs también se marca (verificamos ambos casos uniformes).
+      if (cfg.expectReleased) {
+        assert(
+          stub.requests[0]!.releasedAtMs !== null,
+          `${cfg.name}: expected releasedAtMs to be set`,
+        )
+      }
+
+      // Contrato respetado en todos los casos (incluso en transport-error el
+      // stub recibió la solicitud bien formada antes del corte).
       assert(
         stub.contractErrors.length === 0,
-        `stub contract errors: ${stub.contractErrors.join('; ')}`,
+        `${cfg.name}: stub contract errors: ${stub.contractErrors.join('; ')}`,
       )
+
+      // Presencia Redis: tras denegar, el servidor cleanup() debe haber
+      // retirado al usuario. Tolerante al naming interno — comprobamos que
+      // no queden claves con userId en db 15. 2 segundos de margen por la
+      // naturaleza async de la limpieza.
+      if (cfg.checkPresenceCleared) {
+        await sleep(200)
+        const keys = await srv.redis.keys(`*${cfg.userId}*`)
+        // Los tickets caducan solos; el que importa es la presencia activa.
+        const presenceKeys = keys.filter((k) => k.includes('presence') || k.includes('session'))
+        assert(
+          presenceKeys.length === 0,
+          `${cfg.name}: presence/session keys still present: ${presenceKeys.join(', ')}`,
+        )
+      }
     } finally {
       uninstall()
     }
-    console.log('PASS: denied-banned')
+    console.log(`PASS: ${cfg.name}`)
   } finally {
     await srv.stop().catch((e) => console.error('[cleanup] srv.stop:', e))
     await stub.stop().catch((e) => console.error('[cleanup] stub.stop:', e))
   }
+}
+
+async function scenarioDeniedBanned(): Promise<void> {
+  return runDenyScenario({
+    name: 'denied-banned',
+    userId: USER_B,
+    stubBehavior: {
+      kind: 'respond',
+      response: { status: 200, body: { authorized: false, reason: 'banned' } },
+    },
+    expectedReason: 'banned',
+    expectReleased: true,
+  })
+}
+
+async function scenarioDeniedSuspended(): Promise<void> {
+  return runDenyScenario({
+    name: 'denied-suspended',
+    userId: '00000000-0000-0000-0000-00000000dddd',
+    stubBehavior: {
+      kind: 'respond',
+      response: { status: 200, body: { authorized: false, reason: 'suspended' } },
+    },
+    expectedReason: 'suspended',
+    expectReleased: true,
+    checkPresenceCleared: true,
+  })
+}
+
+async function scenarioDeniedNotAMember(): Promise<void> {
+  return runDenyScenario({
+    name: 'denied-not-a-member',
+    userId: '00000000-0000-0000-0000-00000000eeee',
+    stubBehavior: {
+      kind: 'respond',
+      response: { status: 200, body: { authorized: false, reason: 'not_a_member' } },
+    },
+    expectedReason: 'not_a_member',
+    expectReleased: true,
+    checkPresenceCleared: true,
+  })
+}
+
+async function scenarioDeniedTransportError(): Promise<void> {
+  // El stub rompe el socket TCP tras recibir la solicitud. El fetch de Node
+  // debe fallar; el SessionAuthorizer debe devolver transport_error sin
+  // fallback permisivo. La reconexión acaba en unauthorized_now reason=
+  // transport_error con el ws cerrado.
+  return runDenyScenario({
+    name: 'denied-transport-error',
+    userId: '00000000-0000-0000-0000-00000000ffff',
+    stubBehavior: { kind: 'destroy-socket' },
+    expectedReason: 'transport_error',
+    expectReleased: true, // releasedAtMs se marca justo antes de destroy().
+    checkPresenceCleared: true,
+  })
 }
 
 async function scenarioObserverSensitivity(): Promise<void> {
@@ -573,6 +745,15 @@ async function main(): Promise<void> {
       break
     case 'denied-banned':
       await scenarioDeniedBanned()
+      break
+    case 'denied-suspended':
+      await scenarioDeniedSuspended()
+      break
+    case 'denied-not-a-member':
+      await scenarioDeniedNotAMember()
+      break
+    case 'denied-transport-error':
+      await scenarioDeniedTransportError()
       break
     case 'observer-sensitivity':
     case 'window-observed': // alias de compat con el chunk A

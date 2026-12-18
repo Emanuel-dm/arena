@@ -45,7 +45,14 @@ describe('SW-05.3 reauth flow integration (spawned harness)', () => {
     expect(existsSync(HARNESS_JS)).toBe(true)
   })
 
-  it.each(['happy-reconnect', 'denied-banned', 'observer-sensitivity'])(
+  it.each([
+    'happy-reconnect',
+    'denied-banned',
+    'denied-suspended',
+    'denied-not-a-member',
+    'denied-transport-error',
+    'observer-sensitivity',
+  ])(
     'scenario: %s',
     (scenario) => {
       const { status, stdout, stderr } = runScenario(scenario)
