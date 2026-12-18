@@ -6,7 +6,7 @@ Written for: THE ARENA architecture reviewer (owner).
 | --------- | ------------------------------------------------------------------------------------------ |
 | Hito      | Social World — SW-05 QA & Ops                                                              |
 | Base      | SW-04.4 mergeado en `main` (`e947bdc`), 196 phpunit / 83+5 vitest / typecheck + lint green |
-| Estado    | **Revisión v2 — ajustes del owner integrados (2026-12-18); sin código hasta aprobación expresa** |
+| Estado    | **Revisión v3 — 2 precisiones finales del owner integradas (2026-12-18); aprobado para merge** |
 | Alcance   | Reconexión, pub/sub blocks, admin UI, observabilidad, load test, runbook, checklist        |
 | **Fuera** | Chess Engine, matchmaking, finance, nuevas features sociales, mobile nativa                |
 
@@ -45,9 +45,20 @@ Hoy el cliente colyseus.js abre un WS limpio por sesión. Una pérdida de red < 
 - Si vence sin reconexión, se emite `user_left` normal y el slot queda libre.
 - Cliente: envoltorio `ReconnectingColyseusClient` con backoff exponencial 250 ms → 2 s, máximo 5 intentos; recupera `reconnectionToken` del `Room` y lo reinyecta.
 
-**Consistencia entre snapshot y catchup (ajuste del owner — crítico)**
+**Consistencia entre snapshot y catchup (precisión v3 del owner — crítica)**
 
-Cada mensaje de chat tiene `id` UUID v7 (ya en `chat_messages`, monotónico por tiempo UTC) y cada WS emite un `seq` local por scope monotónico. El cliente mantiene `last_seen_msg_id` por scope (lobby y por room) en memoria.
+> UUID v7 identifica un mensaje, **no define orden estricto**. El `time_low` de un UUID v7 refleja la hora de generación del lado que lo crea (hoy Laravel, podría ser Node en el futuro), **no** el orden de commit en Postgres. Dos inserts concurrentes pueden terminar con `id_a < id_b` pero `created_at_a > created_at_b`, o incluso con el mismo `created_at` al microsegundo. Por eso `message_id` sirve para **idempotencia e identidad**, y el **orden** se decide por otra columna.
+
+Separación de identidad y orden:
+
+| Rol        | Campo                      | Tipo             | Propiedad                                                                                         |
+| ---------- | -------------------------- | ---------------- | ------------------------------------------------------------------------------------------------- |
+| Identidad  | `chat_messages.id`         | UUID v7          | Globalmente único. Idempotencia. No se usa para ordenar.                                          |
+| Orden      | `(created_at, id)`         | `(TIMESTAMPTZ, UUID)` | Cursor compuesto. `created_at` es el `now()` UTC de la tx que inserta; `id` es tie-breaker determinístico lexicográfico. La monotonía es **persistida por tx**, no por generación. |
+
+Esto no requiere nueva columna ni dependencia: `created_at` ya está en `chat_messages` y es rellenado por Laravel en `BatchChatController` dentro de la tx.
+
+Cliente mantiene **por scope** (lobby, por room, por DM pair): `last_seen_cursor = { created_at, id }` — se actualiza cada vez que el cliente procesa un mensaje en vivo y al final de cada `chat:catchup`.
 
 Al reconectar:
 
@@ -55,17 +66,46 @@ Al reconectar:
    - Lobby: `UserStatus != banned` y JWT no revocado (chequeo contra `refresh_tokens` family).
    - Room privada: re-ejecutar `RoomPolicy::canJoin($user, $room)` — si el usuario fue expulsado, bloqueado por el dueño, o la room expiró, la reconexión se rechaza con `reason: unauthorized_now` y el cliente cae al flujo de login normal.
 2. Server envía `world:snapshot` (entidades + posiciones actuales) **sin** chat.
-3. Server envía `chat:catchup` con los mensajes del scope cuyo `id > last_seen_msg_id` ordenados ascendente, hasta un máximo de **N=50**. Si hay más, el payload incluye `has_more: true` + `oldest_delivered_id`, y el cliente pide el resto por el REST paginado existente (cursor = `oldest_delivered_id`).
-4. Si el cliente nunca recibió un mensaje del scope (primera entrada), `last_seen_msg_id` es `null` y se usa el histórico REST normal — `chat:catchup` solo opera en reconexión.
-5. Los mensajes publicados durante la ventana de 15 s se persisten vía el batch sender igual que en operación normal; el fan-out al cliente que estaba caído se omite en vivo y se cubre por `chat:catchup`.
+3. Server envía `chat:catchup` con los mensajes del scope. El filtro por scope se resuelve contra el esquema real de `chat_messages` (SW-01, migración `2026_12_11_100006`), que **no** tiene una columna `scope_key` sino que discrimina por columnas específicas según el scope:
+
+   | scope    | Discriminador real                                                                              |
+   | -------- | ----------------------------------------------------------------------------------------------- |
+   | `lobby`  | ninguno — todo `scope='lobby'` es un único canal                                                |
+   | `room`   | `room_id = :room_id`                                                                            |
+   | `direct` | `((sender_id = :a AND recipient_id = :b) OR (sender_id = :b AND recipient_id = :a))` (par ordenado) |
+
+   Ejemplo para `scope='room'`:
+
+   ```sql
+   SELECT id, created_at, sent_at, sender_id, recipient_id, room_id, body, mentions_resolved
+   FROM chat_messages
+   WHERE scope = 'room'
+     AND room_id = :room_id
+     AND (created_at, id) > (:since_created_at, :since_id)
+   ORDER BY created_at ASC, id ASC
+   LIMIT 50;
+   ```
+
+   Si el resultado trae 50 filas y existe al menos una más, el payload incluye `has_more: true` y `next_cursor = (created_at, id)` de la última fila devuelta, para que el cliente pida el resto por el REST paginado existente usando el mismo cursor compuesto.
+4. Si el cliente nunca procesó un mensaje del scope, `last_seen_cursor` es `null` y se usa el histórico REST normal — `chat:catchup` solo opera en reconexión.
+5. Los mensajes publicados durante la ventana de 15 s se persisten vía el batch sender dentro de una tx Postgres con `created_at = now() at time zone 'utc'`; el fan-out al cliente que estaba caído se omite en vivo y se cubre por `chat:catchup`.
 
 Garantías:
 
-- **No duplicados**: filtrado por `id > last_seen_msg_id`.
-- **No pérdida**: el batch sender persiste todo lo que pasó por el server; si `has_more` es true, el REST paginado cubre el gap.
+- **No duplicados**: filtrado por `(created_at, id) > since_cursor` — el tie-breaker `id` resuelve empates de microsegundo sin ambigüedad.
+- **No pérdida**: el batch sender persiste todo lo que pasó por el server; si `has_more` es true, el REST paginado cubre el gap con el mismo cursor.
 - **No autorización stale**: `canJoin` se re-ejecuta en cada reconexión, incluso dentro de la ventana de 15 s.
+- **Monotonía persistida, no generada**: el cursor se mueve adelante solo cuando la tx del server commitea; no asumimos monotonía global de UUID v7 entre procesos concurrentes.
 
-Si el cliente pierde del todo `last_seen_msg_id` (recarga de página) la reconexión no aplica: se abre sesión nueva y se usa el histórico REST desde el principio.
+Si el cliente pierde `last_seen_cursor` (recarga de página) la reconexión no aplica: sesión nueva + histórico REST desde el principio.
+
+**Índices de soporte**: la migración de SW-05.3 (cuando se implemente la reconexión) debe incluir, si aún no existen:
+
+- Para rooms: `CREATE INDEX idx_chat_messages_room_cursor ON chat_messages (room_id, created_at, id) WHERE scope = 'room'`.
+- Para lobby: `CREATE INDEX idx_chat_messages_lobby_cursor ON chat_messages (created_at, id) WHERE scope = 'lobby'`.
+- Para DM: `CREATE INDEX idx_chat_messages_direct_pair_cursor ON chat_messages (LEAST(sender_id, recipient_id), GREATEST(sender_id, recipient_id), created_at, id) WHERE scope = 'direct'` para que el cursor compuesto no degrade bajo carga.
+
+El índice existente `(scope, room_id, sent_at)` no sirve para este cursor porque usa `sent_at`, no `created_at`. SW-05.3 revisa si se mantiene o se reemplaza según el perfil de queries real.
 
 ### A.3 Qué pedir al owner
 
@@ -86,7 +126,9 @@ Si el cliente pierde del todo `last_seen_msg_id` (recarga de página) la reconex
 ### B.2 Diseño propuesto
 
 - Introducir canal Redis `arena:social:events` (DB 1, prefix `arena:`).
-- Laravel publica eventos canónicos en write. Cada evento incluye `event_id` (UUID v7, monotónico UTC), `v: 1`, `type`, `occurred_at` UTC ISO 8601, y una `seq` global monotónica (bigint) obtenida con `INCR arena:social:events:seq` **antes** de `PUBLISH`. `seq` resuelve ordenamiento entre eventos con `occurred_at` idéntico.
+- **Modelo de confianza (precisión v3 del owner)**: Redis Pub/Sub **no garantiza entrega durable**. Un suscriptor que no está conectado en el momento del `PUBLISH` pierde ese evento; no hay reintento ni persistencia. El diseño de SW-05 no intenta convertir Pub/Sub en durable (sin Streams, sin outbox, sin nuevas dependencias). La consistencia se recupera por reconstrucción desde Postgres (§B.2 resync).
+- Laravel publica eventos canónicos en write. Cada evento incluye `event_id` (UUID v7 — identidad e idempotencia, **no** orden), `v: 1`, `type`, `occurred_at` UTC ISO 8601, y una `seq` bigint obtenida con `INCR arena:social:events:seq`. `seq` es orden **best-effort** para resolver llegadas fuera de orden entre eventos con `occurred_at` idéntico.
+- **`INCR` y `PUBLISH` no son atómicos (precisión v3 del owner)**: son dos round-trips distintos a Redis. Un fallo entre ambos (crash del proceso Laravel, pérdida de red, Redis OOM) puede dejar `seq` incrementado sin evento publicado. **Saltos en `seq` son esperables** y no se tratan como inconsistencia; el subscriber nunca asume que recibió todos los `seq` consecutivos. La única garantía es orden por `seq` entre los eventos que **sí** llegaron.
 
 Tipos:
 
@@ -105,19 +147,25 @@ Tipos:
   - Si la cache tiene `removed` con `seq` mayor que el `created` entrante, el estado final sigue siendo `removed`.
   - Las caches guardan el último `seq` aplicado por par para resolver llegadas fuera de orden sin consultar Postgres.
 
-**Resync post-desconexión (ajuste del owner)**
+**Resync post-desconexión (precisión v3 del owner)**
 
 Si `SocialEventsSubscriber` pierde conexión con Redis:
 
 1. Se marca `socialEvents.state = degraded` y se emite métrica `arena_social_pubsub_state{state="degraded"}`.
-2. Al reconectar:
-   - **No** se depende del TTL de 60 s para recuperar consistencia.
-   - El subscriber vacía `BlocksCache` y `FriendshipsCache` por completo (`cache.clear()`).
-   - Cada lookup subsiguiente hace single-flight contra Laravel vía el endpoint existente `/internal/social/blocks/{a}/{b}` (y el análogo que se agregue para friendships en SW-05.2 si hace falta), reconstruyendo cache on-demand desde la fuente persistente.
+2. Durante la degradación, **las caches no pueden servir entradas previas**:
+   - En cuanto el estado cambia a `degraded`, `BlocksCache` y `FriendshipsCache` se marcan como `invalid` (no `clear` todavía — ver siguiente punto).
+   - **Prohibido devolver valores cacheados anteriores a la caída** aunque su TTL siga vigente: el subscriber no puede probar que esos valores sigan reflejando el estado de Postgres.
+   - Toda lectura mientras `state = degraded` o `state = resyncing` consulta Laravel directamente vía el endpoint interno con single-flight; nunca al cache.
+3. Al reconectar el socket pub/sub:
+   - El subscriber vacía `BlocksCache` y `FriendshipsCache` por completo (`cache.clear()`), pasa a `state = resyncing`.
+   - Cada lookup subsiguiente hace single-flight contra Laravel vía `/internal/social/blocks/{a}/{b}` (y el análogo para friendships), reconstruyendo cache on-demand desde la fuente persistente.
+   - Solo cuando se completa el primer ciclo de eventos recibidos sin error (p. ej. recibir un heartbeat o el primer evento de la ventana post-reconexión) el estado pasa a `connected` y la cache vuelve a servir resultados.
    - Se loguea `social.pubsub.resync` estructurado con duración de la degradación.
-3. Backoff de reconnect: 250 ms → 5 s exponencial, sin techo (reconexión eventual).
+4. Backoff de reconnect: 250 ms → 5 s exponencial, sin techo (reconexión eventual).
 
-Esto garantiza que cualquier evento perdido durante la caída queda cubierto por reconstrucción desde Postgres, no por espera al TTL.
+Esto garantiza que cualquier evento perdido durante la caída queda cubierto por reconstrucción desde Postgres, no por espera al TTL ni por servir valores potencialmente stale.
+
+> **Explícito**: SW-05 no introduce Redis Streams, outbox pattern ni ninguna dependencia nueva. La durabilidad se obtiene exclusivamente desde Postgres como fuente de verdad.
 
 ### B.3 Qué pedir al owner
 
@@ -196,7 +244,7 @@ Mínimo set con tipos corregidos:
 | `arena_blocks_cache_hits_total`                     | counter    | —                                       | Hits; el ratio se deriva (hits / (hits+miss)) en PromQL. |
 | `arena_blocks_cache_misses_total`                   | counter    | —                                       | Misses.                                                  |
 | `arena_social_pubsub_events_total`                  | counter    | `type` ∈ enum bounded                   | Eventos recibidos por tipo.                              |
-| `arena_social_pubsub_state`                         | gauge      | `state` ∈ {connected, degraded}         | 1/0 por estado.                                          |
+| `arena_social_pubsub_state`                         | gauge      | `state` ∈ {connected, degraded, resyncing} | 1/0 por estado.                                        |
 
 **Laravel (`arena_api_` prefix)**
 
@@ -214,7 +262,7 @@ Mínimo set con tipos corregidos:
 - Node: ya usa `pino`. Añadir `trace_id` (ULID por conexión) y `session_id` en todos los logs del lifecycle del cliente.
 - Laravel: migrar `Log::info` sueltos a channel `structured` con `monolog/processor` que inyecta `request_id`, `user_id` (si aplica), `route`, `method`, `duration_ms`.
 - Formato: JSON una línea, UTC ISO 8601 en `@timestamp`.
-- PII en logs: nunca loguear email, password hash, refresh token, access token ni body completo de `/internal/chat/batch`. Mensajes de chat: solo `scope`, `author_id`, `len`, nunca el `body`.
+- PII en logs: nunca loguear email, password hash, refresh token, access token ni body completo de `/internal/chat/batch`. Mensajes de chat: solo `scope`, `sender_id`, `len`, nunca el `body`.
 
 ### D.3 Qué pedir al owner
 
@@ -367,9 +415,9 @@ Cada sub-fase pasa por `main` con PR propio, 1 review y suite verde. SW-05 se da
 
 ---
 
-## J. Decisiones del owner — firmadas 2026-12-18 (v2)
+## J. Decisiones del owner — firmadas 2026-12-18 (v3, final)
 
-Las 14 decisiones del borrador inicial quedan aprobadas; los ajustes explícitos del owner se integran en §A–G como cambios normativos. Resumen consolidado:
+Las 14 decisiones del borrador inicial quedan aprobadas; los ajustes de v2 y las 2 precisiones finales de v3 se integran en §A–G como cambios normativos. Resumen consolidado:
 
 | #  | Decisión                                                                                                                                                      | Estado    |
 | -- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
@@ -388,7 +436,7 @@ Las 14 decisiones del borrador inicial quedan aprobadas; los ajustes explícitos
 | 13 | Retención de logs 30 d local; agregador externo fuera de SW-05.                                                                                               | Aprobado  |
 | 14 | Load test: 100 clientes, warm-up 2 min + 10 min estables, reportar p50/p95/p99, verificación por `message_id`, entorno completamente documentado.             | Ajustado  |
 
-**Ajustes transversales del owner integrados en el RFC**:
+**Ajustes transversales integrados (v2 + v3)**:
 
 - `/metrics` protegido: sin exponer en Internet, allowlist IP + Basic Auth. Prohibidos labels de alta cardinalidad (`user_id`, `session_id`, `trace_id`).
 - Semántica de métricas corregida: `arena_ws_connections` gauge, `_opened_total` / `_closed_total` counters; cache hit ratio derivado de dos counters.
@@ -398,6 +446,20 @@ Las 14 decisiones del borrador inicial quedan aprobadas; los ajustes explícitos
 - Dead letter del `BatchSender` documentado como no durable.
 - `/admin` sobre hostname privado con allowlist de IP + Basic Auth.
 
+**Precisiones v3 (finales)**:
+
+- **Identidad vs orden**: `message_id` (UUID v7) sirve para idempotencia/identidad; **el orden de mensajes se decide por el cursor compuesto `(created_at, id)`** sobre la tx commit time de Postgres. No se asume monotonía global de UUID v7 entre procesos concurrentes. Índices de soporte: uno parcial por scope sobre las columnas reales del esquema (`chat_messages` no tiene `scope_key`; discrimina por `room_id` en rooms y `(sender_id, recipient_id)` par ordenado en DM) — detalle en §A.2.
+- **Pub/Sub no durable**: Redis Pub/Sub es best-effort. `INCR` y `PUBLISH` **no son atómicos** — saltos de `seq` son esperables ante crashes entre ambos y no se tratan como inconsistencia. Durante `degraded` / `resyncing` **las caches quedan inválidas**: toda lectura va directo a Laravel con single-flight; prohibido servir valores cacheados anteriores a la caída aunque el TTL siga vigente. La durabilidad se obtiene exclusivamente desde Postgres. **No se introducen Streams, outbox ni nuevas dependencias.**
+
 **Gate para abrir SW-05.2**
 
-El owner firma esta versión del RFC con aprobación expresa. **No se escribe código ni se abre `feature/sw-05.2` hasta esa firma.** SW-05.1 permanece exclusivamente documental.
+Owner aprueba esta versión del RFC con firma expresa. Al mergear PR #6:
+
+1. `develop` sincroniza con `main` por fast-forward.
+2. Se corta `feature/sw-05.2` desde `main`.
+3. **Alcance autorizado de SW-05.2 — exclusivamente**:
+   - Canal pub/sub `arena:social:events` (publisher en Laravel, suscriptor `SocialEventsSubscriber` en Node).
+   - `BlocksCache` invalidation vía evento.
+   - Reglas de resync §B.2 (caches inválidas durante `degraded`/`resyncing`, reconstrucción desde Postgres).
+   - Pruebas reales contra Redis (no mocks).
+4. **Fuera de SW-05.2**: reconexión WS (SW-05.3), observabilidad (SW-05.4), admin UI (SW-05.5), load test (SW-05.6), runbook (SW-05.7), Chess Engine.
