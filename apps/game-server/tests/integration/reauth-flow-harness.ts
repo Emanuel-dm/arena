@@ -319,7 +319,14 @@ function countByByte(log: FrameRecord[], byte: number): number {
 }
 
 // ───────────────────── Colyseus bring-up ─────────────────────
-async function bootColyseus(authzApiUrl: string): Promise<{
+interface BootOptions {
+  /** Override de la ventana de reconexión (segundos). Default 15 (prod). */
+  allowReconnectionSeconds?: number
+}
+async function bootColyseus(
+  authzApiUrl: string,
+  options: BootOptions = {},
+): Promise<{
   port: number
   stop: () => Promise<void>
   roomSlugToUuid: Map<string, string>
@@ -361,6 +368,7 @@ async function bootColyseus(authzApiUrl: string): Promise<{
     blocksOf: async () => new Set<string>(),
     resolveRoomId: async (slug) => roomSlugToUuid.get(slug) ?? null,
     sessionAuthorizer,
+    allowReconnectionSeconds: options.allowReconnectionSeconds,
   }
 
   gameServer.define('lobby', LobbyRoom, { deps })
@@ -403,6 +411,32 @@ async function sleep(ms: number): Promise<void> {
 function getUnderlyingWs(room: ClientRoom): ObservableWs {
   const conn = (room as unknown as { connection: { transport: { ws: ObservableWs } } }).connection
   return conn.transport.ws
+}
+
+/**
+ * Verificación completa del cleanup de presencia según el schema real de
+ * PresenceTracker (apps/game-server/src/social/presence.ts):
+ *   - presence:room:room:{slug}:members    SREM del userId
+ *   - presence:user:{userId}:sessions      SET vacío o inexistente
+ *   - presence:session:{sessionId}         HASH eliminado por completo
+ * La clave presence:user:{userId}:state es de duración por TTL y no se
+ * asserta aquí (el contrato no exige limpieza inmediata).
+ */
+async function assertPresenceCleared(
+  redis: Redis,
+  scenarioName: string,
+  userId: string,
+  sessionId: string,
+): Promise<void> {
+  const inRoom = await redis.sismember('presence:room:room:arena-01:members', userId)
+  assert(inRoom === 0, `${scenarioName}: user still in room presence set`)
+  const sessionsCard = await redis.scard(`presence:user:${userId}:sessions`)
+  assert(sessionsCard === 0, `${scenarioName}: user still has ${sessionsCard} presence sessions`)
+  const sessionHashExists = await redis.exists(`presence:session:${sessionId}`)
+  assert(
+    sessionHashExists === 0,
+    `${scenarioName}: presence:session:${sessionId} hash still exists`,
+  )
 }
 
 // ───────────────────── Scenarios ─────────────────────
@@ -630,13 +664,7 @@ async function runDenyScenario(cfg: DenyScenarioConfig): Promise<void> {
       // indexada por sessionId, no por userId).
       if (cfg.checkPresenceCleared) {
         await sleep(200)
-        const inRoom = await srv.redis.sismember(
-          'presence:room:room:arena-01:members',
-          cfg.userId,
-        )
-        assert(inRoom === 0, `${cfg.name}: user still in room presence set`)
-        const sessionsCard = await srv.redis.scard(`presence:user:${cfg.userId}:sessions`)
-        assert(sessionsCard === 0, `${cfg.name}: user still has ${sessionsCard} presence sessions`)
+        await assertPresenceCleared(srv.redis, cfg.name, cfg.userId, room.sessionId)
       }
     } finally {
       uninstall()
@@ -753,6 +781,91 @@ async function scenarioObserverSensitivity(): Promise<void> {
   }
 }
 
+async function scenarioExpiredNoReconnect(): Promise<void> {
+  // Chunk C: expiración de la ventana sin reconexión.
+  //
+  // Setup: ventana reducida a 1s para no inflar la suite. Es una inyección
+  // vía LobbyRoomDeps.allowReconnectionSeconds; el default en producción
+  // sigue siendo 15s. El contrato que se prueba — expiración → cleanup —
+  // es independiente del número concreto de segundos.
+  //
+  // Invariantes:
+  //   - Drop no consentido dispara allowReconnection(1s).
+  //   - Nadie reconecta en ese intervalo.
+  //   - El timeout de Colyseus rechaza el Deferred → nuestro catch ejecuta
+  //     cleanup() → state.players eliminado, presencia limpia.
+  //   - NO se llamó al endpoint /internal/rooms/authorize (no hay reconexión
+  //     que autorizar): stub.requests.length === 0.
+  //   - El usuario puede volver a entrar con un flujo de autenticación
+  //     normal (nuevo ticket + joinOrCreate) → prueba que no quedan
+  //     recursos bloqueados.
+  const WINDOW_SECONDS = 1
+  const USER = '00000000-0000-0000-0000-000000000001'
+  const stub = new AuthzStub()
+  await stub.start()
+  const srv = await bootColyseus(stub.url, { allowReconnectionSeconds: WINDOW_SECONDS })
+  try {
+    const client = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
+    const token = await mintJwt(USER)
+    const ticket1 = await issueTicket(srv.redis, 'arena-01', USER)
+    const room = await client.joinOrCreate('room', { slug: 'arena-01', token, ticket: ticket1 })
+    const sessionId = room.sessionId
+    const ws1 = getUnderlyingWs(room)
+    await sleep(100)
+
+    // Drop no consentido y NO reconectar.
+    ws1.close(1000, 'drop')
+
+    // Esperar a que la ventana expire con margen (1s + 500ms de buffer).
+    await sleep(WINDOW_SECONDS * 1000 + 500)
+
+    // Invariante 1: nunca se llamó al authorize (nadie reconectó).
+    assert(
+      stub.requests.length === 0,
+      `expected 0 authorize requests when no reconnect happens, got ${stub.requests.length}`,
+    )
+    assert(
+      stub.contractErrors.length === 0,
+      `stub contract errors: ${stub.contractErrors.join('; ')}`,
+    )
+
+    // Invariante 2: presencia limpia (sala, sesiones del user, hash de sesión).
+    await assertPresenceCleared(srv.redis, 'expired-no-reconnect', USER, sessionId)
+
+    // Invariante 3: el usuario puede volver a entrar con un flujo nuevo.
+    // Si quedaran recursos bloqueados (p. ej. ticket consumido pero sesión
+    // fantasma), este join fallaría. Un ticket nuevo + joinOrCreate deben
+    // completar el handshake como una sesión completamente fresca.
+    const ticket2 = await issueTicket(srv.redis, 'arena-01', USER)
+    const freshClient = new ColyseusClient(`ws://127.0.0.1:${srv.port}`)
+    const freshRoom = await freshClient.joinOrCreate('room', {
+      slug: 'arena-01',
+      token,
+      ticket: ticket2,
+    })
+    assert(
+      typeof freshRoom.sessionId === 'string' && freshRoom.sessionId.length > 0,
+      'fresh re-entry must produce a new sessionId',
+    )
+    assert(
+      freshRoom.sessionId !== sessionId,
+      `fresh re-entry sessionId should differ from the expired one (${freshRoom.sessionId} vs ${sessionId})`,
+    )
+    // Y debe tener reconnectionToken propio (es una nueva sesión, no un restore).
+    assert(
+      typeof freshRoom.reconnectionToken === 'string',
+      'fresh re-entry must get a fresh reconnectionToken',
+    )
+    freshRoom.leave(true)
+    await sleep(50)
+
+    console.log(`PASS: expired-no-reconnect (window=${WINDOW_SECONDS}s)`)
+  } finally {
+    await srv.stop().catch((e) => console.error('[cleanup] srv.stop:', e))
+    await stub.stop().catch((e) => console.error('[cleanup] stub.stop:', e))
+  }
+}
+
 // ───────────────────── Dispatcher ─────────────────────
 async function main(): Promise<void> {
   const scenario = process.argv[2]
@@ -771,6 +884,9 @@ async function main(): Promise<void> {
       break
     case 'denied-transport-error':
       await scenarioDeniedTransportError()
+      break
+    case 'expired-no-reconnect':
+      await scenarioExpiredNoReconnect()
       break
     case 'observer-sensitivity':
     case 'window-observed': // alias de compat con el chunk A

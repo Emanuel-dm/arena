@@ -51,6 +51,7 @@ describe('SW-05.3 reauth flow integration (spawned harness)', () => {
     'denied-suspended',
     'denied-not-a-member',
     'denied-transport-error',
+    'expired-no-reconnect',
     'observer-sensitivity',
   ])(
     'scenario: %s',

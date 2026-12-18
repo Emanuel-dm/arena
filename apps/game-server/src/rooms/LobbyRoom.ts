@@ -56,6 +56,13 @@ export interface LobbyRoomDeps {
    * ahora porque el lobby no tiene canJoin.
    */
   sessionAuthorizer?: SessionAuthorizer
+  /**
+   * SW-05.3: ventana de reconexión en segundos. Default 15s (contrato
+   * owner-approved). Parametrizable únicamente para los tests de integración
+   * que deben esperar la expiración sin inflar el tiempo de la suite.
+   * Producción NO debe pasar este parámetro.
+   */
+  allowReconnectionSeconds?: number
 }
 
 /**
@@ -138,7 +145,10 @@ export class LobbyRoom extends Room<LobbyState> {
     // detectado al próximo refresh del JWT (TTL 600s).
     if (!consented) {
       try {
-        await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
+        await this.allowReconnection(
+          client,
+          this.deps.allowReconnectionSeconds ?? ALLOW_RECONNECTION_SECONDS,
+        )
         // Reconectó: conservar player state tal como está.
         return
       } catch {
@@ -381,7 +391,10 @@ export class RoomRoom extends Room<LobbyState> {
     // Deferred<Client> (el NUEVO Client al reconectar) o rechaza en timeout.
     let reconnectedClient: Client
     try {
-      reconnectedClient = await this.allowReconnection(client, ALLOW_RECONNECTION_SECONDS)
+      reconnectedClient = await this.allowReconnection(
+        client,
+        this.deps.allowReconnectionSeconds ?? ALLOW_RECONNECTION_SECONDS,
+      )
     } catch {
       // Timeout a los 15s o cierre explícito.
       await cleanup()
