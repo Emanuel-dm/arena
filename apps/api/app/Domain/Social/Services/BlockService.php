@@ -8,22 +8,40 @@ use App\Domain\Social\Models\Block;
 
 final class BlockService
 {
+    public function __construct(private readonly SocialEventPublisher $publisher)
+    {
+    }
+
     /**
      * Idempotente: no duplica. Devuelve el Block (nuevo o existente).
+     * Publica block.created solo cuando la fila es realmente nueva, para
+     * evitar duplicar eventos en re-blocks idempotentes.
      */
     public function block(string $blockerId, string $blockedId, ?string $reason = null): Block
     {
-        return Block::firstOrCreate(
+        $b = Block::firstOrCreate(
             ['blocker_id' => $blockerId, 'blocked_id' => $blockedId],
             ['reason' => $reason],
         );
+
+        if ($b->wasRecentlyCreated) {
+            $this->publisher->blockCreated($blockerId, $blockedId);
+        }
+
+        return $b;
     }
 
     public function unblock(string $blockerId, string $blockedId): bool
     {
-        return Block::where('blocker_id', $blockerId)
+        $deleted = Block::where('blocker_id', $blockerId)
             ->where('blocked_id', $blockedId)
             ->delete() > 0;
+
+        if ($deleted) {
+            $this->publisher->blockRemoved($blockerId, $blockedId);
+        }
+
+        return $deleted;
     }
 
     /**

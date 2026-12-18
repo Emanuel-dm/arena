@@ -46,3 +46,31 @@ export function redisFromEnv(env: Record<string, string | undefined> = process.e
 
   return createArenaRedis({ host, port, db, password: env.REDIS_PASSWORD })
 }
+
+/**
+ * Cliente dedicado a pub/sub. ioredis requiere conexion aparte para subscribers,
+ * y recomienda maxRetriesPerRequest=null para que no aborte comandos durante
+ * la ventana de reconexion. Mismo prefix y DB que `redisFromEnv`.
+ */
+export function redisSubscriberFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): Redis {
+  const host = env.REDIS_HOST ?? '127.0.0.1'
+  const port = Number(env.REDIS_PORT ?? '6379')
+  const db = Number(env.REDIS_ARENA_DB ?? '1')
+
+  const opts: RedisOptions = {
+    host,
+    port,
+    db,
+    keyPrefix: 'arena:',
+    enableReadyCheck: true,
+    maxRetriesPerRequest: null,
+    lazyConnect: false,
+  }
+  if (env.REDIS_PASSWORD) {
+    opts.password = env.REDIS_PASSWORD
+  }
+
+  return new Redis(opts)
+}

@@ -59,7 +59,8 @@ final class BlockController extends Controller
         if ($block->blocker_id !== $request->user()->id) {
             abort(Response::HTTP_FORBIDDEN);
         }
-        $block->delete();
+        // Via el service para que se publique block.removed.
+        $this->blocks->unblock($block->blocker_id, $block->blocked_id);
 
         return response()->json(null, Response::HTTP_NO_CONTENT);
     }
