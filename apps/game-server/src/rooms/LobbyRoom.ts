@@ -17,6 +17,7 @@ import { ChatHandler, type SessionPeerView } from '../chat/ChatHandler'
 import { PresenceTracker } from '../social/presence'
 import { DestinationRateLimiter, MovementService, directionBetween } from '../world/MovementService'
 import { RoomAuthorizer } from './RoomAuthorizer'
+import { installReauthGate } from './reauthGate'
 import type { SessionAuthorizer } from './SessionAuthorizer'
 
 // SW-05.3: ventana de reconexión. Colyseus 0.16 emite reconnection token nativo.
@@ -387,10 +388,16 @@ export class RoomRoom extends Room<LobbyState> {
       return
     }
 
-    // CRÍTICO: marcar pendingReauth SÍNCRONAMENTE antes del próximo await,
-    // para que cualquier comando que llegue entre que Colyseus adjunta el
-    // listener de mensajes y la respuesta del authorizer sea rechazado.
+    // CRÍTICO: marcar pendingReauth e instalar el gate de salida ANTES
+    // del primer `await`. Esto es seguro porque todas las continuaciones
+    // posteriores a .resolve(client) del Deferred son microtasks; nuestra
+    // continuación (esta función) corre antes de que Colyseus retome
+    // `_onJoin` para enviar JOIN_ROOM y, más tarde, de que llegue cualquier
+    // tick de setPatchRate. El gate filtra en `client.raw` los paquetes
+    // Protocol.ROOM_STATE (14) y Protocol.ROOM_STATE_PATCH (15); deja pasar
+    // JOIN_ROOM, ROOM_DATA (para `unauthorized_now`) y ERROR.
     this.pendingReauth.add(sessionId)
+    const uninstallGate = installReauthGate(reconnectedClient)
 
     let result
     try {
@@ -401,12 +408,12 @@ export class RoomRoom extends Room<LobbyState> {
       result = { authorized: false, reason: 'transport_error' as const }
     }
 
-    // Independientemente del resultado, limpiar el flag de reauth.
+    // Limpiar flag de reauth siempre; el gate se maneja según el outcome.
     this.pendingReauth.delete(sessionId)
 
     if (!result.authorized) {
-      // Notificar y cerrar en el cliente RECONECTADO (no el `client` del
-      // onLeave original, que ya está muerto).
+      // Mantener el gate ACTIVO hasta cerrar el socket, para que patches
+      // en curso no se filtren mientras cerramos la conexión.
       try {
         reconnectedClient.send('unauthorized_now', { reason: result.reason })
       } catch {
@@ -417,10 +424,19 @@ export class RoomRoom extends Room<LobbyState> {
       } catch {
         // idem
       }
+      // No llamamos uninstallGate(): la conexión se cierra, no se recupera.
       await cleanup()
       return
     }
-    // Autorizado: conservar state.
+
+    // Autorizado: retirar gate y mandar full state para que el cliente se
+    // sincronice con los deltas que recibió (bloqueados) durante la ventana.
+    uninstallGate()
+    try {
+      this.sendFullState(reconnectedClient)
+    } catch {
+      // defensa: si falla, el próximo patch delta eventualmente alineará.
+    }
   }
 
   private async handleChat(client: Client, message: ChatSendMessage): Promise<void> {
